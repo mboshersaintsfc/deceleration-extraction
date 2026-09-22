@@ -62,6 +62,31 @@ DECEL_SETTINGS = {
     "stop_zone_mps": 0.5,
 }
 
+# Goalkeepers do not reach outfield running speeds, so the outfield thresholds
+# reject almost all of their decelerations. The GK profile lowers the two speed
+# gates only. The endpoint rules (stop-zone velocity and search window) are
+# deliberately shared, because stopping behaviour does not differ by position.
+#
+# The GK speed gates are also exposed in the sidebar so they can be tuned
+# (e.g. down to 3.0 / 4.0) without a code change or redeploy.
+DECEL_SETTINGS_GK = {
+    "rep_threshold_mps": 3.5,
+    "min_peak_speed_mps": 4.5,
+    "stop_search_after_down_s": 1.2,
+    "stop_zone_mps": 0.5,
+}
+
+# Squad group labels. These are used as column values, Excel sheet suffixes and
+# UI tab names, so they are defined once here.
+GROUP_OUTFIELD = "Outfield"
+GROUP_GK = "Goalkeeper"
+
+# Catapult position slugs that identify a goalkeeper. Confirmed against the
+# /positions endpoint, which returns exactly one GK entry: slug "GK",
+# name "Goal Keeper". The extra spellings are defensive only.
+GK_POSITION_SLUGS = {"GK", "GKP", "G"}
+GK_POSITION_NAME_HINTS = ("goal keeper", "goalkeeper", "keeper")
+
 
 # -----------------------------
 # Streamlit page config
@@ -229,6 +254,56 @@ def clean_filename(value: str) -> str:
     value = re.sub(r"[^a-z0-9_\-]+", "_", value)
     value = re.sub(r"_+", "_", value)
     return value.strip("_") or "catapult_10hz_velocity"
+
+
+# -----------------------------
+# Squad group (Outfield / Goalkeeper)
+# -----------------------------
+def athlete_position_slug(athlete: Dict[str, Any]) -> str:
+    """Return the Catapult position slug for an athlete, e.g. 'GK' or 'CM'."""
+    return str(safe_get(athlete, ["position", "position_code"], "") or "").strip().upper()
+
+
+def athlete_position_name(athlete: Dict[str, Any]) -> str:
+    """Return the readable position name, e.g. 'Goal Keeper'."""
+    return str(safe_get(athlete, ["position_name", "position"], "") or "").strip()
+
+
+def is_goalkeeper(athlete: Dict[str, Any]) -> bool:
+    """Decide whether a Catapult athlete record is a goalkeeper.
+
+    The period athletes endpoint returns position, position_id and position_name
+    directly, so no extra roster lookup is needed. Slug is checked first because
+    it is the canonical value; the name check is a fallback for records where the
+    slug is missing.
+    """
+    if athlete_position_slug(athlete) in GK_POSITION_SLUGS:
+        return True
+
+    name = athlete_position_name(athlete).lower()
+    return any(hint in name for hint in GK_POSITION_NAME_HINTS)
+
+
+def squad_group_for_athlete(athlete: Dict[str, Any], gk_override_ids: Optional[set] = None) -> str:
+    """Return the squad group, honouring any manual override from the UI.
+
+    The override exists because OpenField position data can be wrong or missing
+    for a given athlete, and the analyst needs to be able to correct it without
+    waiting for the roster to be fixed.
+    """
+    athlete_id = str(safe_get(athlete, ["id", "athlete_id"], ""))
+
+    if gk_override_ids is not None:
+        return GROUP_GK if athlete_id in gk_override_ids else GROUP_OUTFIELD
+
+    return GROUP_GK if is_goalkeeper(athlete) else GROUP_OUTFIELD
+
+
+def settings_for_group(group: str, gk_settings: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """Return the deceleration settings that apply to a squad group."""
+    if group == GROUP_GK:
+        return gk_settings if gk_settings is not None else DECEL_SETTINGS_GK
+    return DECEL_SETTINGS
 
 
 # -----------------------------
@@ -428,10 +503,13 @@ def flatten_sensor_payload(
     activity_label: str,
     period_export_label: str,
     period_order: int,
+    squad_group: str = GROUP_OUTFIELD,
 ) -> List[Dict[str, Any]]:
     rows = []
 
     athlete_id = str(safe_get(athlete, ["id", "athlete_id"], ""))
+    position_slug = athlete_position_slug(athlete)
+    position_name = athlete_position_name(athlete)
     first_name = str(safe_get(athlete, ["first_name", "athlete_first_name"], "")).strip()
     last_name = str(safe_get(athlete, ["last_name", "athlete_last_name"], "")).strip()
     fallback_athlete_name = " ".join([first_name, last_name]).strip() or athlete_id
@@ -472,6 +550,9 @@ def flatten_sensor_payload(
                 {
                     "athlete_name": athlete_name,
                     "athlete_id": athlete_id,
+                    "squad_group": squad_group,
+                    "position": position_slug,
+                    "position_name": position_name,
                     "activity_name": activity_label,
                     "activity_id": activity_id,
                     "period_name": period_name,
@@ -950,6 +1031,7 @@ def analyse_player_period(
     athlete_name: str,
     period_label: str,
     settings: Dict[str, float] = DECEL_SETTINGS,
+    squad_group: str = GROUP_OUTFIELD,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Analyse one athlete-period and return rep metrics plus detection notes.
 
@@ -1034,6 +1116,7 @@ def analyse_player_period(
         output_rows.append(
             {
                 "Athlete": athlete_name,
+                "Squad Group": squad_group,
                 "Period": period_label,
                 "Rep": int(rep_row["rep"]),
                 "Start Time (s)": start_time,
@@ -1062,6 +1145,8 @@ def analyse_player_period(
                 "Late Stage Deceleration (m/s/s)": late_deceleration,
                 "Endpoint Method": endpoint_method,
                 "Estimated Frequency (Hz)": fs,
+                "Rep Threshold Used (m/s)": settings["rep_threshold_mps"],
+                "Min Peak Speed Used (m/s)": settings["min_peak_speed_mps"],
                 "QC Flags": qc_flags,
             }
         )
@@ -1136,6 +1221,7 @@ def build_rep_breakdown_sheet(rep_metrics: pd.DataFrame, test_date_label: str) -
     """Readable per-rep sheet: outcomes for every detected rep."""
     columns = [
         "Athlete",
+        "Squad Group",
         "Date of Test",
         "Period",
         "Rep",
@@ -1161,6 +1247,7 @@ def build_deep_dive_rep_audit(rep_metrics: pd.DataFrame) -> pd.DataFrame:
     audit_cols = [
         "Athlete",
         "Athlete ID",
+        "Squad Group",
         "Period",
         "Period Name",
         "Period ID",
@@ -1191,13 +1278,19 @@ def build_deep_dive_rep_audit(rep_metrics: pd.DataFrame) -> pd.DataFrame:
         "Late Stage Deceleration (m/s/s)",
         "Endpoint Method",
         "Estimated Frequency (Hz)",
+        "Rep Threshold Used (m/s)",
+        "Min Peak Speed Used (m/s)",
         "QC Flags",
     ]
     existing = [col for col in audit_cols if col in rep_metrics.columns]
     return rep_metrics[existing].copy() if existing else pd.DataFrame(columns=audit_cols)
 
 
-def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> Dict[str, pd.DataFrame]:
+def analyse_extracted_velocity_data(
+    df: pd.DataFrame,
+    test_date_label: str,
+    gk_settings: Optional[Dict[str, float]] = None,
+) -> Dict[str, pd.DataFrame]:
     """Run deceleration analysis and return a fluid, ordered Excel workbook structure.
 
     Workbook intent:
@@ -1207,6 +1300,10 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
     3. Deep Dive Points = the exact start/peak/drop/endpoint/split points used.
     4. Settings/notes/errors = audit trail.
     """
+    # Resolve the GK settings once so the Settings sheet reports the thresholds
+    # that were actually applied, including any sidebar tuning.
+    active_gk_settings = gk_settings if gk_settings is not None else DECEL_SETTINGS_GK
+
     group_cols = [
         "period_order",
         "period_export_label",
@@ -1214,6 +1311,7 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
         "period_id",
         "athlete_name",
         "athlete_id",
+        "squad_group",
     ]
     group_cols = [col for col in group_cols if col in df.columns]
 
@@ -1234,23 +1332,32 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
             period_name = str(group_values.get("period_name", period_label) or period_label)
             period_id = str(group_values.get("period_id", "") or "")
             athlete_id = str(group_values.get("athlete_id", "") or "")
+            squad_group = str(group_values.get("squad_group", GROUP_OUTFIELD) or GROUP_OUTFIELD)
+
+            # Goalkeepers are analysed with the lower GK speed gates; everyone
+            # else uses the unchanged outfield thresholds.
+            group_settings = settings_for_group(squad_group, gk_settings=gk_settings)
 
             try:
                 metrics, notes = analyse_player_period(
                     export_df=export_df,
                     athlete_name=athlete_name,
                     period_label=period_label,
-                    settings=DECEL_SETTINGS,
+                    settings=group_settings,
+                    squad_group=squad_group,
                 )
 
                 if not metrics.empty:
+                    # Column order is Athlete, Squad Group, Period, ...
+                    # so Athlete ID goes at 1 and the period fields after Period.
                     metrics.insert(1, "Athlete ID", athlete_id)
-                    metrics.insert(3, "Period Name", period_name)
-                    metrics.insert(4, "Period ID", period_id)
+                    metrics.insert(4, "Period Name", period_name)
+                    metrics.insert(5, "Period ID", period_id)
                     metrics_frames.append(metrics)
 
                 if not notes.empty:
                     notes["Athlete ID"] = athlete_id
+                    notes["Squad Group"] = squad_group
                     notes["Period Name"] = period_name
                     notes["Period ID"] = period_id
                     notes_frames.append(notes)
@@ -1259,6 +1366,7 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
                     {
                         "Athlete": athlete_name,
                         "Athlete ID": athlete_id,
+                        "Squad Group": squad_group,
                         "Period": period_label,
                         "Period Name": period_name,
                         "Period ID": period_id,
@@ -1269,6 +1377,7 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
     rep_metrics_columns = [
         "Athlete",
         "Athlete ID",
+        "Squad Group",
         "Period",
         "Period Name",
         "Period ID",
@@ -1299,6 +1408,8 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
         "Late Stage Deceleration (m/s/s)",
         "Endpoint Method",
         "Estimated Frequency (Hz)",
+        "Rep Threshold Used (m/s)",
+        "Min Peak Speed Used (m/s)",
         "QC Flags",
     ]
 
@@ -1306,24 +1417,44 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
     rep_metrics = rep_metrics[[col for col in rep_metrics_columns if col in rep_metrics.columns]]
 
     detection_notes = pd.concat(notes_frames, ignore_index=True) if notes_frames else pd.DataFrame(
-        columns=["Athlete", "Athlete ID", "Period", "Period Name", "Period ID", "Note"]
+        columns=["Athlete", "Athlete ID", "Squad Group", "Period", "Period Name", "Period ID", "Note"]
     )
     processing_errors_df = pd.DataFrame(processing_errors)
     if processing_errors_df.empty:
-        processing_errors_df = pd.DataFrame(columns=["Athlete", "Athlete ID", "Period", "Period Name", "Period ID", "Error"])
+        processing_errors_df = pd.DataFrame(
+            columns=["Athlete", "Athlete ID", "Squad Group", "Period", "Period Name", "Period ID", "Error"]
+        )
 
     outcomes = build_outcomes_sheet(rep_metrics, test_date_label)
     rep_breakdown = build_rep_breakdown_sheet(rep_metrics, test_date_label)
     deep_dive_rep_audit = round_numeric_columns(build_deep_dive_rep_audit(rep_metrics))
+
+    # Per-group outcome sheets. The combined Outcomes sheet is kept for import;
+    # these two exist so GK and outfield results can be read separately without
+    # filtering, which is what the squad tabs show on screen.
+    outcomes_outfield = build_outcomes_sheet(
+        rep_metrics[rep_metrics.get("Squad Group", GROUP_OUTFIELD) == GROUP_OUTFIELD]
+        if "Squad Group" in rep_metrics.columns else rep_metrics,
+        test_date_label,
+    )
+    outcomes_gk = build_outcomes_sheet(
+        rep_metrics[rep_metrics["Squad Group"] == GROUP_GK]
+        if "Squad Group" in rep_metrics.columns else pd.DataFrame(),
+        test_date_label,
+    )
 
     settings_sheet = pd.DataFrame(
         {
             "Setting": [
                 "Primary Outcome Sheet",
                 "Best Rep Rule",
+                "Squad Groups",
+                "Goalkeeper Identification",
                 "Rep Detection Rule",
-                "Rep Threshold",
-                "Minimum Peak Speed",
+                "Rep Threshold (Outfield)",
+                "Minimum Peak Speed (Outfield)",
+                "Rep Threshold (Goalkeeper)",
+                "Minimum Peak Speed (Goalkeeper)",
                 "Deceleration Endpoint",
                 "Endpoint Search Window",
                 "Stop-Zone Velocity",
@@ -1334,9 +1465,13 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
             "Value": [
                 "Outcomes sheet reports one row per athlete: athlete name, date of test, best total deceleration, and the early/late values from that same best-total rep.",
                 "Best rep is selected by maximum Total Deceleration only. Early and late are not independently maximised; they correspond to the athlete's best-total rep.",
-                f"Velocity crosses above {DECEL_SETTINGS['rep_threshold_mps']:g} m/s, reaches a valid peak, drops below {DECEL_SETTINGS['rep_threshold_mps']:g} m/s, then reaches Vlow in the first below-{DECEL_SETTINGS['stop_zone_mps']:g} m/s stopping trough.",
-                f"{DECEL_SETTINGS['rep_threshold_mps']} m/s",
-                f"{DECEL_SETTINGS['min_peak_speed_mps']} m/s",
+                f"Athletes are split into {GROUP_OUTFIELD} and {GROUP_GK}. Each group is analysed with its own rep threshold and minimum peak speed, shown below. Every other rule is identical across groups. The Squad Group column on the Rep Breakdown and Deep Dive Points sheets shows which group each rep belongs to, and every rep also records the exact thresholds used.",
+                f"Goalkeepers are identified automatically from the Catapult athlete position (slug '{'/'.join(sorted(GK_POSITION_SLUGS))}' or a position name containing 'goalkeeper'/'keeper'), as returned by the period athletes endpoint. The analyst can override this per athlete in the app before extraction.",
+                f"Velocity crosses above the group rep threshold, reaches a valid peak, drops below that threshold, then reaches Vlow in the first below-{DECEL_SETTINGS['stop_zone_mps']:g} m/s stopping trough.",
+                f"{DECEL_SETTINGS['rep_threshold_mps']:g} m/s",
+                f"{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s",
+                f"{active_gk_settings['rep_threshold_mps']:g} m/s",
+                f"{active_gk_settings['min_peak_speed_mps']:g} m/s",
                 f"Vlow endpoint: after dropping below the rep threshold, velocity must pass below {DECEL_SETTINGS['stop_zone_mps']:g} m/s. Vlow is the lowest velocity inside the first below-{DECEL_SETTINGS['stop_zone_mps']:g} m/s stopping trough, before velocity passes back above {DECEL_SETTINGS['stop_zone_mps']:g} m/s during rebound/backpedal.",
                 f"{DECEL_SETTINGS['stop_search_after_down_s']} s after dropping below threshold",
                 f"{DECEL_SETTINGS['stop_zone_mps']} m/s",
@@ -1350,6 +1485,8 @@ def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> D
     # Ordered dictionary insertion controls workbook sheet order.
     return {
         "Outcomes": outcomes,
+        "Outcomes - Outfield": outcomes_outfield,
+        "Outcomes - GK": outcomes_gk,
         "Rep Breakdown": rep_breakdown,
         "Deep Dive Points": deep_dive_rep_audit,
         "Detection Notes": detection_notes,
@@ -1689,8 +1826,16 @@ def build_rep_visualisation(raw_df: pd.DataFrame, rep_row: pd.Series) -> Tuple[g
 
     return fig, round_numeric_columns(summary)
 
-def render_rep_visualiser(raw_df: pd.DataFrame, deep_dive_points: pd.DataFrame) -> None:
-    """Interactive player/rep graph shown inside the app after extraction."""
+def render_rep_visualiser(
+    raw_df: pd.DataFrame,
+    deep_dive_points: pd.DataFrame,
+    key_suffix: str = "",
+) -> None:
+    """Interactive player/rep graph shown inside the app after extraction.
+
+    key_suffix keeps the widget keys unique when the visualiser is rendered more
+    than once on the same page, which happens with the squad group tabs.
+    """
     if raw_df.empty or deep_dive_points.empty:
         return
 
@@ -1706,7 +1851,7 @@ def render_rep_visualiser(raw_df: pd.DataFrame, deep_dive_points: pd.DataFrame) 
     if not athletes:
         return
 
-    selected_athlete = st.selectbox("Visualiser athlete", athletes, key="visualiser_athlete")
+    selected_athlete = st.selectbox("Visualiser athlete", athletes, key=f"visualiser_athlete{key_suffix}")
     athlete_reps = deep_dive_points[deep_dive_points["Athlete"].astype(str) == selected_athlete].copy()
 
     def rep_label(row: pd.Series) -> str:
@@ -1716,7 +1861,7 @@ def render_rep_visualiser(raw_df: pd.DataFrame, deep_dive_points: pd.DataFrame) 
 
     athlete_reps["_rep_label"] = athlete_reps.apply(rep_label, axis=1)
     rep_labels = athlete_reps["_rep_label"].tolist()
-    selected_rep_label = st.selectbox("Visualiser rep", rep_labels, key="visualiser_rep")
+    selected_rep_label = st.selectbox("Visualiser rep", rep_labels, key=f"visualiser_rep{key_suffix}")
     rep_row = athlete_reps[athlete_reps["_rep_label"] == selected_rep_label].iloc[0]
 
     fig, summary = build_rep_visualisation(raw_df, rep_row)
@@ -1763,8 +1908,46 @@ def render_latest_outputs() -> None:
     else:
         athlete_count = rep_breakdown["Athlete"].nunique() if "Athlete" in rep_breakdown.columns else 0
         st.success(f"Detected {len(rep_breakdown):,} valid rep(s) across {athlete_count} athlete(s).")
-        st.write("Outcomes: best total rep per athlete")
-        st.dataframe(outcomes, use_container_width=True)
+
+        # Squad group tabs. The GK tab is filtered automatically from the
+        # Squad Group column set during extraction.
+        def _group_slice(frame: pd.DataFrame, group: Optional[str]) -> pd.DataFrame:
+            if group is None or "Squad Group" not in frame.columns:
+                return frame
+            return frame[frame["Squad Group"] == group]
+
+        tab_specs = [
+            ("All athletes", None, "_all"),
+            (GROUP_OUTFIELD, GROUP_OUTFIELD, "_outfield"),
+            (GROUP_GK, GROUP_GK, "_gk"),
+        ]
+
+        for tab, (tab_label, group, suffix) in zip(st.tabs([spec[0] for spec in tab_specs]), tab_specs):
+            with tab:
+                group_breakdown = _group_slice(rep_breakdown, group)
+                group_points = _group_slice(deep_dive_points, group)
+
+                if group_breakdown.empty:
+                    if group == GROUP_GK:
+                        st.info(
+                            "No goalkeeper reps were detected. If goalkeepers were in this period, try lowering "
+                            "the GK thresholds in the sidebar (for example 3.0 / 4.0) and extracting again."
+                        )
+                    else:
+                        st.info(f"No {tab_label.lower()} reps were detected.")
+                    continue
+
+                group_outcomes = (
+                    outcomes if group is None
+                    else build_outcomes_sheet(group_breakdown, group_breakdown.get("Date of Test", pd.Series([""])).iloc[0])
+                )
+
+                n_athletes = group_breakdown["Athlete"].nunique() if "Athlete" in group_breakdown.columns else 0
+                st.caption(f"{len(group_breakdown):,} rep(s) across {n_athletes} athlete(s).")
+                st.write("Outcomes: best total rep per athlete")
+                st.dataframe(group_outcomes, use_container_width=True)
+
+                render_rep_visualiser(raw_df, group_points, key_suffix=suffix)
 
     col_a, col_b = st.columns(2)
     with col_a:
@@ -1791,7 +1974,7 @@ def render_latest_outputs() -> None:
             for item in failed_requests:
                 st.write(item)
 
-    render_rep_visualiser(raw_df, deep_dive_points)
+    # The rep visualiser is rendered inside each squad group tab above.
 
     with st.expander("Rep breakdown preview"):
         st.dataframe(rep_breakdown.head(300), use_container_width=True)
@@ -1807,11 +1990,24 @@ def render_latest_outputs() -> None:
         with st.expander("Processing errors"):
             st.dataframe(processing_errors_df, use_container_width=True)
 
+    # Report the GK thresholds that actually produced these results, taken from
+    # the reps themselves rather than the current sidebar values, which may have
+    # been changed since the extraction ran.
+    gk_threshold_label = f"{DECEL_SETTINGS_GK['rep_threshold_mps']:g}"
+    gk_peak_label = f"{DECEL_SETTINGS_GK['min_peak_speed_mps']:g}"
+    if "Squad Group" in deep_dive_points.columns and "Rep Threshold Used (m/s)" in deep_dive_points.columns:
+        gk_rows = deep_dive_points[deep_dive_points["Squad Group"] == GROUP_GK]
+        if not gk_rows.empty:
+            gk_threshold_label = f"{_safe_float(gk_rows['Rep Threshold Used (m/s)'].iloc[0]):g}"
+            gk_peak_label = f"{_safe_float(gk_rows['Min Peak Speed Used (m/s)'].iloc[0]):g}"
+
     with st.expander("Analysis rule used"):
         st.markdown(
             f"""
-- Rep starts when velocity crosses above `{DECEL_SETTINGS['rep_threshold_mps']:g} m/s`.
-- A valid rep must reach at least `{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s`.
+- Athletes are split into **{GROUP_OUTFIELD}** and **{GROUP_GK}**, using the Catapult position field with a manual override available before extraction.
+- Outfield: rep starts above `{DECEL_SETTINGS['rep_threshold_mps']:g} m/s` and must peak at `{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s` or higher.
+- Goalkeeper: rep starts above `{gk_threshold_label} m/s` and must peak at `{gk_peak_label} m/s` or higher.
+- Only these two speed gates differ between groups. Every other rule below is identical.
 - Braking phase starts from Vmax and ends at Vlow.
 - Vlow is the lowest velocity in the first below-`{DECEL_SETTINGS['stop_zone_mps']:g} m/s` stopping trough after dropping below `{DECEL_SETTINGS['rep_threshold_mps']:g} m/s`.
 - The first point below `{DECEL_SETTINGS['stop_zone_mps']:g} m/s` is **not** automatically used; the app tracks that first trough and takes its minimum value before rebound/backpedal crosses back above `{DECEL_SETTINGS['stop_zone_mps']:g} m/s`.
@@ -1855,6 +2051,47 @@ with st.sidebar:
     # Stream type is intentionally not exposed in the UI.
     # If omitted, Catapult returns the stream type assigned to the period/activity in OpenField.
     stream_type = None
+
+    # Goalkeeper thresholds are tunable because GK running speeds vary a lot by
+    # individual. Outfield thresholds are deliberately not exposed, so the
+    # established outfield definition cannot be changed by accident.
+    st.divider()
+    st.subheader("Goalkeeper thresholds")
+    st.caption(
+        f"Outfield is fixed at {DECEL_SETTINGS['rep_threshold_mps']:g} / "
+        f"{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s. Lower these if slower GKs are not pulling through."
+    )
+
+    gk_rep_threshold = st.number_input(
+        "GK rep threshold (m/s)",
+        min_value=1.0,
+        max_value=8.0,
+        value=DECEL_SETTINGS_GK["rep_threshold_mps"],
+        step=0.1,
+        format="%.1f",
+        help="Velocity must cross above this for a rep to start. Default 3.5.",
+    )
+
+    gk_min_peak = st.number_input(
+        "GK minimum peak speed (m/s)",
+        min_value=1.0,
+        max_value=10.0,
+        value=DECEL_SETTINGS_GK["min_peak_speed_mps"],
+        step=0.1,
+        format="%.1f",
+        help="A rep is discarded if its peak is below this. Default 4.5.",
+    )
+
+    active_gk_settings = {
+        **DECEL_SETTINGS_GK,
+        "rep_threshold_mps": float(gk_rep_threshold),
+        "min_peak_speed_mps": float(gk_min_peak),
+    }
+
+    if gk_min_peak <= gk_rep_threshold:
+        st.warning(
+            "GK minimum peak speed should be above the GK rep threshold, otherwise the peak check does nothing."
+        )
 
     if st.button("Log out of app"):
         for key in list(st.session_state.keys()):
@@ -1995,89 +2232,104 @@ if missing_time_periods:
         "strategy and stop when Catapult returns no more data."
     )
 
-# ------------------------------------------------------------------
-# TEMPORARY DIAGNOSTIC - remove once GK auto-detection is settled.
-#
-# Purpose: find out whether Catapult supplies a position/group field we can use
-# to identify goalkeepers automatically. Two endpoints are worth checking:
-#   /periods/{id}/athletes  - participation list actually used by this app
-#   /athletes               - full roster, which often carries richer profile data
-# This only reads and displays field names plus a sample athlete. It does not
-# change extraction or analysis.
-# ------------------------------------------------------------------
-with st.expander("Check whether Catapult supplies athlete position (temporary)"):
+# -----------------------------
+# Squad groups: auto-detect goalkeepers, allow manual correction
+# -----------------------------
+# Catapult returns position, position_id and position_name on the period
+# athletes endpoint, so goalkeepers are identified without an extra lookup.
+# The athlete list is cached per period selection so changing the override does
+# not re-hit the API on every Streamlit rerun.
+squad_signature = "|".join(sorted(str(p.get("id", "")) for p in selected_periods))
+
+if st.session_state.get("squad_signature") != squad_signature:
+    with st.spinner("Loading athletes and positions for the selected period(s)..."):
+        squad_athletes: Dict[str, Dict[str, Any]] = {}
+        squad_load_errors: List[str] = []
+
+        for period in selected_periods:
+            period_id = str(period.get("id", ""))
+            if not period_id:
+                continue
+            try:
+                for athlete in get_athletes_in_period(base_url, api_token, period_id):
+                    athlete_id = str(safe_get(athlete, ["id", "athlete_id"], ""))
+                    if athlete_id:
+                        squad_athletes[athlete_id] = athlete
+            except Exception as exc:
+                squad_load_errors.append(f"{period_display_name(period)}: {exc}")
+
+        st.session_state["squad_signature"] = squad_signature
+        st.session_state["squad_athletes"] = squad_athletes
+        st.session_state["squad_load_errors"] = squad_load_errors
+        # Auto-detected goalkeepers become the default selection. Clearing the
+        # stored override forces the multiselect to re-seed from positions.
+        st.session_state.pop("gk_override_ids", None)
+
+squad_athletes = st.session_state.get("squad_athletes", {})
+squad_load_errors = st.session_state.get("squad_load_errors", [])
+
+if squad_load_errors:
+    st.warning("Some athlete lists could not be loaded. Squad grouping may be incomplete.")
+    with st.expander("Athlete loading errors"):
+        for item in squad_load_errors:
+            st.write(item)
+
+if squad_athletes:
+    athlete_label_by_id: Dict[str, str] = {}
+    for athlete_id, athlete in squad_athletes.items():
+        first = str(safe_get(athlete, ["first_name", "athlete_first_name"], "")).strip()
+        last = str(safe_get(athlete, ["last_name", "athlete_last_name"], "")).strip()
+        name = " ".join([first, last]).strip() or athlete_id
+        slug = athlete_position_slug(athlete)
+        athlete_label_by_id[athlete_id] = f"{name} ({slug})" if slug else name
+
+    auto_gk_ids = [aid for aid, athlete in squad_athletes.items() if is_goalkeeper(athlete)]
+    unpositioned = [aid for aid, athlete in squad_athletes.items() if not athlete_position_slug(athlete)]
+
+    sorted_ids = sorted(squad_athletes.keys(), key=lambda aid: athlete_label_by_id[aid].lower())
+    default_gk_ids = st.session_state.get("gk_override_ids", auto_gk_ids)
+
+    st.subheader("Squad groups")
+
+    if auto_gk_ids:
+        st.caption(
+            f"Detected {len(auto_gk_ids)} goalkeeper(s) from Catapult position data out of "
+            f"{len(squad_athletes)} athlete(s). Adjust below if any are wrong."
+        )
+    else:
+        st.caption(
+            f"No goalkeepers detected from Catapult position data across {len(squad_athletes)} athlete(s). "
+            "Select any goalkeepers manually below."
+        )
+
+    selected_gk_ids = st.multiselect(
+        "Goalkeepers (analysed with the GK thresholds)",
+        options=sorted_ids,
+        default=[aid for aid in default_gk_ids if aid in squad_athletes],
+        format_func=lambda aid: athlete_label_by_id.get(aid, aid),
+        help="Pre-filled from the Catapult position field. Everyone not listed here is analysed as outfield.",
+    )
+    st.session_state["gk_override_ids"] = selected_gk_ids
+
+    gk_override_ids = set(selected_gk_ids)
+    n_gk = len(gk_override_ids)
+    n_outfield = len(squad_athletes) - n_gk
+
     st.caption(
-        "Run this once to see what athlete fields Catapult returns. "
-        "Look for anything like position, role, group, tag or squad."
+        f"**{n_outfield} outfield** at {DECEL_SETTINGS['rep_threshold_mps']:g} / "
+        f"{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s  ·  "
+        f"**{n_gk} goalkeeper(s)** at {active_gk_settings['rep_threshold_mps']:g} / "
+        f"{active_gk_settings['min_peak_speed_mps']:g} m/s"
     )
 
-    if st.button("Inspect athlete fields"):
-        diagnostic_period = selected_periods[0]
-        diagnostic_period_id = str(diagnostic_period.get("id", ""))
-
-        st.markdown(f"**Period used for this check:** {period_display_name(diagnostic_period)}")
-
-        # 1. The endpoint the app already calls.
-        st.markdown("---")
-        st.markdown("**Endpoint 1: `/periods/{period_id}/athletes`** (used by this app)")
-        try:
-            diag_athletes = get_athletes_in_period(base_url, api_token, diagnostic_period_id)
-            if not diag_athletes:
-                st.warning("No athletes returned for this period.")
-            else:
-                all_keys = sorted({key for item in diag_athletes if isinstance(item, dict) for key in item})
-                st.write(f"{len(diag_athletes)} athlete(s). Fields present:")
-                st.code("\n".join(all_keys) or "(none)")
-
-                likely = [
-                    key for key in all_keys
-                    if any(term in key.lower() for term in ["position", "role", "group", "tag", "squad", "type"])
-                ]
-                if likely:
-                    st.success(f"Possible position/grouping field(s): {', '.join(likely)}")
-                else:
-                    st.info("No obvious position field on this endpoint. Check endpoint 2 below.")
-
-                st.write("Sample athlete (first record, unredacted):")
-                st.json(diag_athletes[0])
-        except Exception as exc:
-            st.error("Could not load athletes for the diagnostic.")
-            st.exception(exc)
-
-        # 2. The full roster endpoint, which may carry profile data the
-        #    participation endpoint omits.
-        st.markdown("---")
-        st.markdown("**Endpoint 2: `/athletes`** (full roster)")
-        try:
-            roster = extract_list(request_json(base_url, "/athletes", api_token))
-            if not roster:
-                st.warning("No roster data returned, or the token lacks access to /athletes.")
-            else:
-                roster_keys = sorted({key for item in roster if isinstance(item, dict) for key in item})
-                st.write(f"{len(roster)} athlete(s) on the roster. Fields present:")
-                st.code("\n".join(roster_keys) or "(none)")
-
-                likely_roster = [
-                    key for key in roster_keys
-                    if any(term in key.lower() for term in ["position", "role", "group", "tag", "squad", "type"])
-                ]
-                if likely_roster:
-                    st.success(f"Possible position/grouping field(s): {', '.join(likely_roster)}")
-
-                    # Show the distinct values so we can see whether goalkeepers
-                    # are labelled consistently enough to filter on.
-                    for key in likely_roster:
-                        values = sorted({str(item.get(key)) for item in roster if isinstance(item, dict) and item.get(key) not in [None, ""]})
-                        st.write(f"Distinct values for `{key}`:")
-                        st.code("\n".join(values[:40]) or "(empty)")
-                else:
-                    st.info("No obvious position field on the roster either.")
-
-                st.write("Sample athlete (first record, unredacted):")
-                st.json(roster[0])
-        except Exception as exc:
-            st.error("Could not load /athletes for the diagnostic.")
-            st.exception(exc)
+    if unpositioned:
+        st.info(
+            f"{len(unpositioned)} athlete(s) have no position set in OpenField and default to outfield. "
+            "Add them above if any are goalkeepers."
+        )
+else:
+    gk_override_ids = set()
+    st.info("Athlete positions could not be loaded, so all athletes will be analysed as outfield.")
 
 extract_clicked = st.button("Extract and calculate deceleration metrics", type="primary")
 
@@ -2137,8 +2389,11 @@ if extract_clicked:
         last = str(safe_get(athlete, ["last_name", "athlete_last_name"], "")).strip()
         athlete_name = " ".join([first, last]).strip() or athlete_id
 
+        # Manual override wins over the Catapult position field.
+        squad_group = squad_group_for_athlete(athlete, gk_override_ids=gk_override_ids)
+
         status.write(
-            f"Extracting {idx}/{len(export_jobs)}: {period_export_label} — {athlete_name}"
+            f"Extracting {idx}/{len(export_jobs)}: {period_export_label} — {athlete_name} ({squad_group})"
         )
 
         try:
@@ -2159,6 +2414,7 @@ if extract_clicked:
                 activity_label=selected_activity_label,
                 period_export_label=period_export_label,
                 period_order=period_order,
+                squad_group=squad_group,
             )
             all_rows.extend(athlete_rows)
         except Exception as exc:
@@ -2183,6 +2439,9 @@ if extract_clicked:
     ordered_columns = [
         "athlete_name",
         "athlete_id",
+        "squad_group",
+        "position",
+        "position_name",
         "activity_name",
         "activity_id",
         "period_name",
@@ -2224,7 +2483,11 @@ if extract_clicked:
 
     with st.spinner("Calculating deceleration metrics..."):
         test_date_label = selected_date.strftime("%d/%m/%Y") if hasattr(selected_date, "strftime") else str(selected_date)
-        analysis_results = analyse_extracted_velocity_data(df, test_date_label=test_date_label)
+        analysis_results = analyse_extracted_velocity_data(
+            df,
+            test_date_label=test_date_label,
+            gk_settings=active_gk_settings,
+        )
         excel_bytes = analysis_results_to_excel_bytes(analysis_results)
 
     zip_stub = clean_filename(f"catapult_10hz_velocity_{selected_date}_{period_stub}")

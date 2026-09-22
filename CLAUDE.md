@@ -41,12 +41,12 @@ Time is reconstructed as `ts + cs/100` to preserve 10Hz precision, then `build_r
 
 ### The deceleration algorithm
 
-This is the domain core and the part most likely to need changes. All thresholds live in the `DECEL_SETTINGS` dict near the top of the file; the docstrings on `detect_reps` and `find_decel_endpoint` encode the sport-science definition and explain which earlier endpoint rules were rejected and why. Read them before changing behaviour.
+This is the domain core and the part most likely to need changes. Thresholds live in two dicts near the top of the file — `DECEL_SETTINGS` (outfield, 4.5/5.5) and `DECEL_SETTINGS_GK` (goalkeepers, 3.5/4.5, tunable from the sidebar); the docstrings on `detect_reps` and `find_decel_endpoint` encode the sport-science definition and explain which earlier endpoint rules were rejected and why. Read them before changing behaviour.
 
 The rule, per rep:
 
-- Rep starts where velocity crosses **above** `rep_threshold_mps` (4.5).
-- Peak = the **last** sample at maximum velocity before dropping back below threshold (matches the manual ADA convention). Rep is discarded if peak < `min_peak_speed_mps` (5.5).
+- Rep starts where velocity crosses **above** `rep_threshold_mps` (outfield 4.5, GK 3.5).
+- Peak = the **last** sample at maximum velocity before dropping back below threshold (matches the manual ADA convention). Rep is discarded if peak < `min_peak_speed_mps` (outfield 5.5, GK 4.5).
 - `down_idx` = first sample back below threshold. From there, search forward `stop_search_after_down_s` (1.2s).
 - Vlow (endpoint) = the lowest velocity inside the **first** contiguous trough below `stop_zone_mps` (0.5), ending at the rebound back above the stop zone. Taking the global minimum of the window instead would wrongly select a later post-backpedal stop.
 - Reps cannot overlap: the next rep must start after the previous rep's endpoint.
@@ -57,15 +57,27 @@ No smoothing or filtering is applied; negative velocities are clipped to zero to
 
 `build_qc_flags` attaches per-rep warnings (unusual sample frequency, non-standard endpoint method, Vlow not below the stop zone, implausible braking duration, failed interpolation). A clean rep reads `OK`.
 
+### Squad groups (Outfield / Goalkeeper)
+
+Goalkeepers need lower speed gates or the outfield thresholds reject nearly all their decelerations. Athletes are split into two groups and each is analysed with its own thresholds; **only the two speed gates differ**, the endpoint rules are shared because stopping behaviour does not vary by position.
+
+Group assignment happens in the extraction loop and rides through on a `squad_group` column. `is_goalkeeper` reads the Catapult `position` slug (`GK`) with a `position_name` fallback — confirmed present on `/periods/{id}/athletes`, so **no roster join is needed**. A multiselect in the UI overrides the auto-detection per athlete, for when OpenField position data is wrong or missing; `squad_group_for_athlete` honours the override when given one and falls back to auto-detection otherwise.
+
+The GK thresholds are exposed as sidebar `number_input`s (defaulting to 3.5/4.5) so they can be tuned to e.g. 3.0/4.0 without a redeploy. The tuned values flow through `analyse_extracted_velocity_data(gk_settings=...)`. Outfield thresholds are deliberately **not** exposed, so the established definition cannot be changed by accident.
+
+Every rep records `Rep Threshold Used (m/s)` and `Min Peak Speed Used (m/s)`, so a row in the workbook always states which profile produced it.
+
+Lowering the GK gates makes detection more sensitive — expect more reps, some of them junk, since a jog-and-stop can clear 3.5 m/s. `QC Flags` and the Rep Breakdown sheet are where that shows up.
+
 ### Outcomes sheet semantics
 
 `build_outcomes_sheet` picks each athlete's best rep by **Total Deceleration only**. The early and late values reported are from that same rep — they are not independently maximised. This is intentional; preserve it.
 
 ### Auditability
 
-The workbook is designed so a practitioner can verify any number by hand: `Deep Dive Points` exposes every index the algorithm chose (start, peak, drop, endpoint, split, interpolation brackets, estimated sample frequency), and the `Settings` sheet writes out the active thresholds as prose generated from `DECEL_SETTINGS`. If you change the algorithm, update the `Settings` sheet text in `analyse_extracted_velocity_data` to match, or the workbook will misdescribe itself.
+The workbook is designed so a practitioner can verify any number by hand: `Deep Dive Points` exposes every index the algorithm chose (start, peak, drop, endpoint, split, interpolation brackets, estimated sample frequency), and the `Settings` sheet writes out the active thresholds as prose generated from `DECEL_SETTINGS`. If you change the algorithm, update the `Settings` sheet text in `analyse_extracted_velocity_data` to match, or the workbook will misdescribe itself. That sheet lists **both** threshold sets and reports the GK values actually used, including sidebar tuning — not the defaults.
 
-`build_rep_visualisation` / `render_rep_visualiser` draw the same points on a Plotly trace for on-screen checking.
+`build_rep_visualisation` / `render_rep_visualiser` draw the same points on a Plotly trace for on-screen checking. The results area renders All athletes / Outfield / Goalkeeper tabs, each with its own outcomes table and visualiser, so `render_rep_visualiser` takes a `key_suffix` to keep Streamlit widget keys unique across tabs — without it the second tab raises a duplicate-key error.
 
 ### Session state
 
