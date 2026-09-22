@@ -67,8 +67,10 @@ DECEL_SETTINGS = {
 # gates only. The endpoint rules (stop-zone velocity and search window) are
 # deliberately shared, because stopping behaviour does not differ by position.
 #
-# The GK speed gates are also exposed in the sidebar so they can be tuned
-# (e.g. down to 3.0 / 4.0) without a code change or redeploy.
+# These values are fixed and are NOT exposed in the UI, so every session is
+# analysed against the same definition. If slower goalkeepers are not pulling
+# through, change the two values here (e.g. to 3.0 / 4.0) and redeploy, so the
+# change is deliberate, versioned and applies to everyone.
 DECEL_SETTINGS_GK = {
     "rep_threshold_mps": 3.5,
     "min_peak_speed_mps": 4.5,
@@ -299,11 +301,9 @@ def squad_group_for_athlete(athlete: Dict[str, Any], gk_override_ids: Optional[s
     return GROUP_GK if is_goalkeeper(athlete) else GROUP_OUTFIELD
 
 
-def settings_for_group(group: str, gk_settings: Optional[Dict[str, float]] = None) -> Dict[str, float]:
-    """Return the deceleration settings that apply to a squad group."""
-    if group == GROUP_GK:
-        return gk_settings if gk_settings is not None else DECEL_SETTINGS_GK
-    return DECEL_SETTINGS
+def settings_for_group(group: str) -> Dict[str, float]:
+    """Return the fixed deceleration settings that apply to a squad group."""
+    return DECEL_SETTINGS_GK if group == GROUP_GK else DECEL_SETTINGS
 
 
 # -----------------------------
@@ -1286,11 +1286,7 @@ def build_deep_dive_rep_audit(rep_metrics: pd.DataFrame) -> pd.DataFrame:
     return rep_metrics[existing].copy() if existing else pd.DataFrame(columns=audit_cols)
 
 
-def analyse_extracted_velocity_data(
-    df: pd.DataFrame,
-    test_date_label: str,
-    gk_settings: Optional[Dict[str, float]] = None,
-) -> Dict[str, pd.DataFrame]:
+def analyse_extracted_velocity_data(df: pd.DataFrame, test_date_label: str) -> Dict[str, pd.DataFrame]:
     """Run deceleration analysis and return a fluid, ordered Excel workbook structure.
 
     Workbook intent:
@@ -1300,10 +1296,6 @@ def analyse_extracted_velocity_data(
     3. Deep Dive Points = the exact start/peak/drop/endpoint/split points used.
     4. Settings/notes/errors = audit trail.
     """
-    # Resolve the GK settings once so the Settings sheet reports the thresholds
-    # that were actually applied, including any sidebar tuning.
-    active_gk_settings = gk_settings if gk_settings is not None else DECEL_SETTINGS_GK
-
     group_cols = [
         "period_order",
         "period_export_label",
@@ -1336,7 +1328,7 @@ def analyse_extracted_velocity_data(
 
             # Goalkeepers are analysed with the lower GK speed gates; everyone
             # else uses the unchanged outfield thresholds.
-            group_settings = settings_for_group(squad_group, gk_settings=gk_settings)
+            group_settings = settings_for_group(squad_group)
 
             try:
                 metrics, notes = analyse_player_period(
@@ -1465,13 +1457,13 @@ def analyse_extracted_velocity_data(
             "Value": [
                 "Outcomes sheet reports one row per athlete: athlete name, date of test, best total deceleration, and the early/late values from that same best-total rep.",
                 "Best rep is selected by maximum Total Deceleration only. Early and late are not independently maximised; they correspond to the athlete's best-total rep.",
-                f"Athletes are split into {GROUP_OUTFIELD} and {GROUP_GK}. Each group is analysed with its own rep threshold and minimum peak speed, shown below. Every other rule is identical across groups. The Squad Group column on the Rep Breakdown and Deep Dive Points sheets shows which group each rep belongs to, and every rep also records the exact thresholds used.",
+                f"Athletes are split into {GROUP_OUTFIELD} and {GROUP_GK}. Each group is analysed with its own rep threshold and minimum peak speed, shown below. Both threshold sets are fixed in the app and cannot be changed at run time, so every session uses the same definition. Every other rule is identical across groups. The Squad Group column on the Rep Breakdown and Deep Dive Points sheets shows which group each rep belongs to, and every rep also records the exact thresholds used.",
                 f"Goalkeepers are identified automatically from the Catapult athlete position (slug '{'/'.join(sorted(GK_POSITION_SLUGS))}' or a position name containing 'goalkeeper'/'keeper'), as returned by the period athletes endpoint. The analyst can override this per athlete in the app before extraction.",
                 f"Velocity crosses above the group rep threshold, reaches a valid peak, drops below that threshold, then reaches Vlow in the first below-{DECEL_SETTINGS['stop_zone_mps']:g} m/s stopping trough.",
                 f"{DECEL_SETTINGS['rep_threshold_mps']:g} m/s",
                 f"{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s",
-                f"{active_gk_settings['rep_threshold_mps']:g} m/s",
-                f"{active_gk_settings['min_peak_speed_mps']:g} m/s",
+                f"{DECEL_SETTINGS_GK['rep_threshold_mps']:g} m/s",
+                f"{DECEL_SETTINGS_GK['min_peak_speed_mps']:g} m/s",
                 f"Vlow endpoint: after dropping below the rep threshold, velocity must pass below {DECEL_SETTINGS['stop_zone_mps']:g} m/s. Vlow is the lowest velocity inside the first below-{DECEL_SETTINGS['stop_zone_mps']:g} m/s stopping trough, before velocity passes back above {DECEL_SETTINGS['stop_zone_mps']:g} m/s during rebound/backpedal.",
                 f"{DECEL_SETTINGS['stop_search_after_down_s']} s after dropping below threshold",
                 f"{DECEL_SETTINGS['stop_zone_mps']} m/s",
@@ -1930,8 +1922,9 @@ def render_latest_outputs() -> None:
                 if group_breakdown.empty:
                     if group == GROUP_GK:
                         st.info(
-                            "No goalkeeper reps were detected. If goalkeepers were in this period, try lowering "
-                            "the GK thresholds in the sidebar (for example 3.0 / 4.0) and extracting again."
+                            f"No goalkeeper reps were detected at the fixed GK thresholds of "
+                            f"{DECEL_SETTINGS_GK['rep_threshold_mps']:g} / {DECEL_SETTINGS_GK['min_peak_speed_mps']:g} m/s. "
+                            "Check the Detection Notes sheet, and confirm the right athletes are marked as goalkeepers."
                         )
                     else:
                         st.info(f"No {tab_label.lower()} reps were detected.")
@@ -1990,23 +1983,12 @@ def render_latest_outputs() -> None:
         with st.expander("Processing errors"):
             st.dataframe(processing_errors_df, use_container_width=True)
 
-    # Report the GK thresholds that actually produced these results, taken from
-    # the reps themselves rather than the current sidebar values, which may have
-    # been changed since the extraction ran.
-    gk_threshold_label = f"{DECEL_SETTINGS_GK['rep_threshold_mps']:g}"
-    gk_peak_label = f"{DECEL_SETTINGS_GK['min_peak_speed_mps']:g}"
-    if "Squad Group" in deep_dive_points.columns and "Rep Threshold Used (m/s)" in deep_dive_points.columns:
-        gk_rows = deep_dive_points[deep_dive_points["Squad Group"] == GROUP_GK]
-        if not gk_rows.empty:
-            gk_threshold_label = f"{_safe_float(gk_rows['Rep Threshold Used (m/s)'].iloc[0]):g}"
-            gk_peak_label = f"{_safe_float(gk_rows['Min Peak Speed Used (m/s)'].iloc[0]):g}"
-
     with st.expander("Analysis rule used"):
         st.markdown(
             f"""
 - Athletes are split into **{GROUP_OUTFIELD}** and **{GROUP_GK}**, using the Catapult position field with a manual override available before extraction.
 - Outfield: rep starts above `{DECEL_SETTINGS['rep_threshold_mps']:g} m/s` and must peak at `{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s` or higher.
-- Goalkeeper: rep starts above `{gk_threshold_label} m/s` and must peak at `{gk_peak_label} m/s` or higher.
+- Goalkeeper: rep starts above `{DECEL_SETTINGS_GK['rep_threshold_mps']:g} m/s` and must peak at `{DECEL_SETTINGS_GK['min_peak_speed_mps']:g} m/s` or higher.
 - Only these two speed gates differ between groups. Every other rule below is identical.
 - Braking phase starts from Vmax and ends at Vlow.
 - Vlow is the lowest velocity in the first below-`{DECEL_SETTINGS['stop_zone_mps']:g} m/s` stopping trough after dropping below `{DECEL_SETTINGS['rep_threshold_mps']:g} m/s`.
@@ -2052,46 +2034,18 @@ with st.sidebar:
     # If omitted, Catapult returns the stream type assigned to the period/activity in OpenField.
     stream_type = None
 
-    # Goalkeeper thresholds are tunable because GK running speeds vary a lot by
-    # individual. Outfield thresholds are deliberately not exposed, so the
-    # established outfield definition cannot be changed by accident.
+    # Thresholds are fixed for both groups and are not exposed in the UI, so the
+    # analysis definition cannot be changed at run time. To alter them, edit
+    # DECEL_SETTINGS / DECEL_SETTINGS_GK at the top of this file.
     st.divider()
-    st.subheader("Goalkeeper thresholds")
+    st.subheader("Analysis thresholds")
     st.caption(
-        f"Outfield is fixed at {DECEL_SETTINGS['rep_threshold_mps']:g} / "
-        f"{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s. Lower these if slower GKs are not pulling through."
+        f"Outfield: {DECEL_SETTINGS['rep_threshold_mps']:g} / "
+        f"{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s  \n"
+        f"Goalkeeper: {DECEL_SETTINGS_GK['rep_threshold_mps']:g} / "
+        f"{DECEL_SETTINGS_GK['min_peak_speed_mps']:g} m/s  \n"
+        "Rep threshold / minimum peak speed. Fixed for all sessions."
     )
-
-    gk_rep_threshold = st.number_input(
-        "GK rep threshold (m/s)",
-        min_value=1.0,
-        max_value=8.0,
-        value=DECEL_SETTINGS_GK["rep_threshold_mps"],
-        step=0.1,
-        format="%.1f",
-        help="Velocity must cross above this for a rep to start. Default 3.5.",
-    )
-
-    gk_min_peak = st.number_input(
-        "GK minimum peak speed (m/s)",
-        min_value=1.0,
-        max_value=10.0,
-        value=DECEL_SETTINGS_GK["min_peak_speed_mps"],
-        step=0.1,
-        format="%.1f",
-        help="A rep is discarded if its peak is below this. Default 4.5.",
-    )
-
-    active_gk_settings = {
-        **DECEL_SETTINGS_GK,
-        "rep_threshold_mps": float(gk_rep_threshold),
-        "min_peak_speed_mps": float(gk_min_peak),
-    }
-
-    if gk_min_peak <= gk_rep_threshold:
-        st.warning(
-            "GK minimum peak speed should be above the GK rep threshold, otherwise the peak check does nothing."
-        )
 
     if st.button("Log out of app"):
         for key in list(st.session_state.keys()):
@@ -2318,8 +2272,8 @@ if squad_athletes:
     st.caption(
         f"**{n_outfield} outfield** at {DECEL_SETTINGS['rep_threshold_mps']:g} / "
         f"{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s  ·  "
-        f"**{n_gk} goalkeeper(s)** at {active_gk_settings['rep_threshold_mps']:g} / "
-        f"{active_gk_settings['min_peak_speed_mps']:g} m/s"
+        f"**{n_gk} goalkeeper(s)** at {DECEL_SETTINGS_GK['rep_threshold_mps']:g} / "
+        f"{DECEL_SETTINGS_GK['min_peak_speed_mps']:g} m/s"
     )
 
     if unpositioned:
@@ -2483,11 +2437,7 @@ if extract_clicked:
 
     with st.spinner("Calculating deceleration metrics..."):
         test_date_label = selected_date.strftime("%d/%m/%Y") if hasattr(selected_date, "strftime") else str(selected_date)
-        analysis_results = analyse_extracted_velocity_data(
-            df,
-            test_date_label=test_date_label,
-            gk_settings=active_gk_settings,
-        )
+        analysis_results = analyse_extracted_velocity_data(df, test_date_label=test_date_label)
         excel_bytes = analysis_results_to_excel_bytes(analysis_results)
 
     zip_stub = clean_filename(f"catapult_10hz_velocity_{selected_date}_{period_stub}")
