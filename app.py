@@ -1871,22 +1871,29 @@ def render_rep_visualiser(
         st.dataframe(summary, use_container_width=True)
 
 
-def render_latest_outputs() -> None:
+def render_latest_outputs(
+    state_prefix: str = "",
+    group_label: str = "Athletes",
+    group_settings: Optional[Dict[str, float]] = None,
+) -> None:
     """Render the latest extraction/analysis saved in session state.
 
     This lets the athlete/rep visualiser remain interactive after widgets cause
-    Streamlit to rerun the script.
+    Streamlit to rerun the script. state_prefix scopes both the stored results
+    and the widget keys to one squad group, so each top-level tab renders its
+    own outputs independently.
     """
-    if "latest_analysis_results" not in st.session_state:
+    if f"{state_prefix}latest_analysis_results" not in st.session_state:
         return
 
-    analysis_results = st.session_state["latest_analysis_results"]
-    raw_df = st.session_state.get("latest_raw_df", pd.DataFrame())
-    excel_bytes = st.session_state.get("latest_excel_bytes")
-    zip_bytes = st.session_state.get("latest_zip_bytes")
-    file_stub = st.session_state.get("latest_file_stub", "catapult_deceleration_analysis")
-    zip_stub = st.session_state.get("latest_zip_stub", "catapult_10hz_velocity")
-    failed_requests = st.session_state.get("latest_failed_requests", [])
+    settings = group_settings if group_settings is not None else DECEL_SETTINGS
+    analysis_results = st.session_state[f"{state_prefix}latest_analysis_results"]
+    raw_df = st.session_state.get(f"{state_prefix}latest_raw_df", pd.DataFrame())
+    excel_bytes = st.session_state.get(f"{state_prefix}latest_excel_bytes")
+    zip_bytes = st.session_state.get(f"{state_prefix}latest_zip_bytes")
+    file_stub = st.session_state.get(f"{state_prefix}latest_file_stub", "catapult_deceleration_analysis")
+    zip_stub = st.session_state.get(f"{state_prefix}latest_zip_stub", "catapult_10hz_velocity")
+    failed_requests = st.session_state.get(f"{state_prefix}latest_failed_requests", [])
 
     outcomes = analysis_results.get("Outcomes", pd.DataFrame())
     rep_breakdown = analysis_results.get("Rep Breakdown", pd.DataFrame())
@@ -1894,71 +1901,40 @@ def render_latest_outputs() -> None:
     detection_notes = analysis_results.get("Detection Notes", pd.DataFrame())
     processing_errors_df = analysis_results.get("Processing Errors", pd.DataFrame())
 
-    st.subheader("Calculated outputs")
+    st.subheader(f"{group_label}: calculated outputs")
     if rep_breakdown.empty:
-        st.warning("No valid deceleration reps were detected from the selected period(s). Download the Excel output and review the Detection Notes sheet.")
+        st.warning(
+            f"No valid deceleration reps were detected at the {settings['rep_threshold_mps']:g} / "
+            f"{settings['min_peak_speed_mps']:g} m/s thresholds for this group. "
+            "Download the Excel output and review the Detection Notes sheet."
+        )
     else:
         athlete_count = rep_breakdown["Athlete"].nunique() if "Athlete" in rep_breakdown.columns else 0
         st.success(f"Detected {len(rep_breakdown):,} valid rep(s) across {athlete_count} athlete(s).")
+        st.write("Outcomes: best total rep per athlete")
+        st.dataframe(outcomes, use_container_width=True)
 
-        # Squad group tabs. The GK tab is filtered automatically from the
-        # Squad Group column set during extraction.
-        def _group_slice(frame: pd.DataFrame, group: Optional[str]) -> pd.DataFrame:
-            if group is None or "Squad Group" not in frame.columns:
-                return frame
-            return frame[frame["Squad Group"] == group]
-
-        tab_specs = [
-            ("All athletes", None, "_all"),
-            (GROUP_OUTFIELD, GROUP_OUTFIELD, "_outfield"),
-            (GROUP_GK, GROUP_GK, "_gk"),
-        ]
-
-        for tab, (tab_label, group, suffix) in zip(st.tabs([spec[0] for spec in tab_specs]), tab_specs):
-            with tab:
-                group_breakdown = _group_slice(rep_breakdown, group)
-                group_points = _group_slice(deep_dive_points, group)
-
-                if group_breakdown.empty:
-                    if group == GROUP_GK:
-                        st.info(
-                            f"No goalkeeper reps were detected at the fixed GK thresholds of "
-                            f"{DECEL_SETTINGS_GK['rep_threshold_mps']:g} / {DECEL_SETTINGS_GK['min_peak_speed_mps']:g} m/s. "
-                            "Check the Detection Notes sheet, and confirm the right athletes are marked as goalkeepers."
-                        )
-                    else:
-                        st.info(f"No {tab_label.lower()} reps were detected.")
-                    continue
-
-                group_outcomes = (
-                    outcomes if group is None
-                    else build_outcomes_sheet(group_breakdown, group_breakdown.get("Date of Test", pd.Series([""])).iloc[0])
-                )
-
-                n_athletes = group_breakdown["Athlete"].nunique() if "Athlete" in group_breakdown.columns else 0
-                st.caption(f"{len(group_breakdown):,} rep(s) across {n_athletes} athlete(s).")
-                st.write("Outcomes: best total rep per athlete")
-                st.dataframe(group_outcomes, use_container_width=True)
-
-                render_rep_visualiser(raw_df, group_points, key_suffix=suffix)
+        render_rep_visualiser(raw_df, deep_dive_points, key_suffix=f"_{state_prefix}")
 
     col_a, col_b = st.columns(2)
     with col_a:
         if excel_bytes:
             st.download_button(
-                label="Download deceleration results (.xlsx)",
+                label=f"Download {group_label} results (.xlsx)",
                 data=excel_bytes,
                 file_name=f"{file_stub}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
+                key=f"{state_prefix}dl_xlsx",
             )
     with col_b:
         if zip_bytes:
             st.download_button(
-                label="Download raw R-ready player-period CSVs (.zip)",
+                label=f"Download {group_label} raw CSVs (.zip)",
                 data=zip_bytes,
                 file_name=f"{zip_stub}_player_period_files.zip",
                 mime="application/zip",
+                key=f"{state_prefix}dl_zip",
             )
 
     if failed_requests:
@@ -1966,8 +1942,6 @@ def render_latest_outputs() -> None:
         with st.expander("Failed requests"):
             for item in failed_requests:
                 st.write(item)
-
-    # The rep visualiser is rendered inside each squad group tab above.
 
     with st.expander("Rep breakdown preview"):
         st.dataframe(rep_breakdown.head(300), use_container_width=True)
@@ -1986,14 +1960,13 @@ def render_latest_outputs() -> None:
     with st.expander("Analysis rule used"):
         st.markdown(
             f"""
-- Athletes are split into **{GROUP_OUTFIELD}** and **{GROUP_GK}**, using the Catapult position field with a manual override available before extraction.
-- Outfield: rep starts above `{DECEL_SETTINGS['rep_threshold_mps']:g} m/s` and must peak at `{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s` or higher.
-- Goalkeeper: rep starts above `{DECEL_SETTINGS_GK['rep_threshold_mps']:g} m/s` and must peak at `{DECEL_SETTINGS_GK['min_peak_speed_mps']:g} m/s` or higher.
-- Only these two speed gates differ between groups. Every other rule below is identical.
+- This tab analyses **{group_label}** only, at fixed thresholds of `{settings['rep_threshold_mps']:g} m/s` (rep threshold) and `{settings['min_peak_speed_mps']:g} m/s` (minimum peak speed).
+- Rep starts when velocity crosses above `{settings['rep_threshold_mps']:g} m/s` and must peak at `{settings['min_peak_speed_mps']:g} m/s` or higher.
+- The other squad group is analysed on its own tab, with its own thresholds. Only these two speed gates differ; every rule below is identical for both.
 - Braking phase starts from Vmax and ends at Vlow.
-- Vlow is the lowest velocity in the first below-`{DECEL_SETTINGS['stop_zone_mps']:g} m/s` stopping trough after dropping below `{DECEL_SETTINGS['rep_threshold_mps']:g} m/s`.
-- The first point below `{DECEL_SETTINGS['stop_zone_mps']:g} m/s` is **not** automatically used; the app tracks that first trough and takes its minimum value before rebound/backpedal crosses back above `{DECEL_SETTINGS['stop_zone_mps']:g} m/s`.
-- Endpoint search uses a `{DECEL_SETTINGS['stop_search_after_down_s']:g} s` window after dropping below threshold.
+- Vlow is the lowest velocity in the first below-`{settings['stop_zone_mps']:g} m/s` stopping trough after dropping below `{settings['rep_threshold_mps']:g} m/s`.
+- The first point below `{settings['stop_zone_mps']:g} m/s` is **not** automatically used; the app tracks that first trough and takes its minimum value before rebound/backpedal crosses back above `{settings['stop_zone_mps']:g} m/s`.
+- Endpoint search uses a `{settings['stop_search_after_down_s']:g} s` window after dropping below threshold.
 - Early and late deceleration are split at the interpolated 50% velocity-loss point.
 - The interpolation uses the two neighbouring 10Hz points either side of the target velocity and stores the interpolation proportion.
 - The Outcomes sheet reports each athlete's best total deceleration rep, with early/late taken from that same rep.
@@ -2052,183 +2025,213 @@ with st.sidebar:
             del st.session_state[key]
         st.rerun()
 
-st.info(
-    "This app does not export full activities. It uses the selected activity only to find the correct testing period(s), "
-    "then exports the full selected period(s) for all athletes using internal 300-second API chunks. "
-    "The main output is an Excel file containing calculated deceleration metrics plus a deep-dive audit sheet showing the exact peak, endpoint and split used for every rep. A raw CSV ZIP is still available as a backup."
-)
-
-if not api_token:
-    st.warning("Enter your Catapult API token in the sidebar to begin.")
-    st.stop()
-
-start_unix, end_unix = unix_range_for_date(selected_date)
-
-col1, col2 = st.columns([1, 2])
-
-with col1:
-    load_clicked = st.button("Load activities and periods", type="primary")
-
-with col2:
-    st.write(
-        f"Selected date range: `{datetime.fromtimestamp(start_unix, tz=timezone.utc).isoformat()}` "
-        f"to `{datetime.fromtimestamp(end_unix, tz=timezone.utc).isoformat()}`"
-    )
-
-if load_clicked:
-    with st.spinner("Loading periods and activities from Catapult..."):
-        try:
-            all_periods = get_all_periods(base_url, api_token)
-            periods_for_date = filter_periods_by_date(all_periods, start_unix, end_unix)
-            activities = get_activities_optional(base_url, api_token, start_unix, end_unix)
-            activity_options = build_activity_options(
-                periods_for_date=periods_for_date,
-                activities=activities,
-                selected_start_unix=start_unix,
-                selected_end_unix=end_unix,
-            )
-
-            st.session_state["periods_for_date"] = periods_for_date
-            st.session_state["activity_options"] = activity_options
-            st.session_state["activities_loaded"] = True
-
-            st.success(
-                f"Loaded {len(periods_for_date)} period(s) on this date across "
-                f"{len(activity_options)} activity option(s)."
-            )
-        except Exception as exc:
-            st.session_state["activities_loaded"] = False
-            st.error("Could not load Catapult data.")
-            st.exception(exc)
-
-if not st.session_state.get("activities_loaded"):
-    st.stop()
-
-activity_options = st.session_state.get("activity_options", {})
-
-if not activity_options:
-    st.error("No activities/periods found for the selected date.")
-    st.stop()
-
-selected_activity_label = st.selectbox(
-    "Select activity",
-    options=list(activity_options.keys()),
-)
-
-selected_activity_bundle = activity_options[selected_activity_label]
-activity_periods = selected_activity_bundle["periods"]
-
-if not activity_periods:
-    st.error("No periods found for this activity.")
-    st.stop()
-
-# Show only the period name in normal use. If duplicate period names exist
-# within the selected activity, label them as Name 1, Name 2, etc. This is useful
-# for repeated testing bouts such as two separate "Deceleration" periods.
-period_base_labels = [period_display_name(period) for period in activity_periods]
-name_seen: Dict[str, int] = {}
-period_options: Dict[str, Dict[str, Any]] = {}
-period_export_labels: Dict[str, str] = {}
-period_orders: Dict[str, int] = {}
-
-for period_index, (period, base_label) in enumerate(zip(activity_periods, period_base_labels), start=1):
-    name_seen[base_label] = name_seen.get(base_label, 0) + 1
-    duplicate_number = name_seen[base_label]
-
-    # Label for the dropdown. If you have two periods both called
-    # "Deceleration", the app shows "Deceleration 1" and "Deceleration 2".
-    label = base_label
-    if period_base_labels.count(base_label) > 1:
-        label = f"{base_label} {duplicate_number}"
-
-    period_id_for_label = str(period.get("id", f"period_{period_index}"))
-    period_options[label] = period
-    period_export_labels[period_id_for_label] = label
-    period_orders[period_id_for_label] = period_index
-
-selected_period_labels = st.multiselect(
-    "Select period(s)",
-    options=list(period_options.keys()),
-    help="Select one or more testing bouts. Example: Deceleration 1 and Deceleration 2.",
-)
-
-if not selected_period_labels:
-    st.warning("Select at least one period to export.")
-    st.stop()
-
-selected_periods = [period_options[label] for label in selected_period_labels]
-
-if len(selected_periods) > 1:
-    st.caption(
-        f"Selected {len(selected_periods)} periods. The ZIP will contain one CSV per athlete per selected period."
-    )
-
-long_periods = []
-missing_time_periods = []
-for period in selected_periods:
-    period_start = parse_epoch(period.get("start_time"))
-    period_end = parse_epoch(period.get("end_time"))
-    _, duration_seconds = estimate_pages_for_period(period_start, period_end)
-    if duration_seconds is None:
-        missing_time_periods.append(period_display_name(period))
-    elif duration_seconds > LONG_EXPORT_WARNING_SECONDS:
-        long_periods.append((period_display_name(period), duration_seconds))
-
-if long_periods:
-    st.warning(
-        "One or more selected periods is longer than 30 minutes. The app will still try to export the full period(s), "
-        "but this may take longer because every athlete is exported in internal API chunks."
-    )
-
-if missing_time_periods:
-    st.warning(
-        "One or more selected periods does not have usable start/end timestamps. The app will use a fallback paging "
-        "strategy and stop when Catapult returns no more data."
-    )
 
 # -----------------------------
-# Squad groups: auto-detect goalkeepers, allow manual correction
+# Per-group workflow
 # -----------------------------
-# Catapult returns position, position_id and position_name on the period
-# athletes endpoint, so goalkeepers are identified without an extra lookup.
-# The athlete list is cached per period selection so changing the override does
-# not re-hit the API on every Streamlit rerun.
-squad_signature = "|".join(sorted(str(p.get("id", "")) for p in selected_periods))
+def run_group_workflow(
+    squad_group: str,
+    base_url: str,
+    api_token: str,
+    selected_date,
+    stream_type: Optional[str],
+) -> None:
+    """Run the full select -> extract -> analyse -> download flow for one squad group.
 
-if st.session_state.get("squad_signature") != squad_signature:
-    with st.spinner("Loading athletes and positions for the selected period(s)..."):
-        squad_athletes: Dict[str, Dict[str, Any]] = {}
-        squad_load_errors: List[str] = []
+    Each top-level tab calls this once. Everything is namespaced by group via
+    state_prefix, so the Outfield and Goalkeeper tabs keep independent period
+    selections, athlete selections and results, and only extract their own
+    athletes from Catapult.
+    """
+    group_settings = settings_for_group(squad_group)
+    is_gk_tab = squad_group == GROUP_GK
 
-        for period in selected_periods:
-            period_id = str(period.get("id", ""))
-            if not period_id:
-                continue
+    group_label = "Goalkeepers" if is_gk_tab else "Outfield players"
+    group_noun = "goalkeeper" if is_gk_tab else "outfield"
+    group_slug = "gk" if is_gk_tab else "outfield"
+    state_prefix = f"{group_slug}_"
+
+    st.info(
+        "This app does not export full activities. It uses the selected activity only to find the correct testing period(s), "
+        "then exports the full selected period(s) for all athletes using internal 300-second API chunks. "
+        "The main output is an Excel file containing calculated deceleration metrics plus a deep-dive audit sheet showing the exact peak, endpoint and split used for every rep. A raw CSV ZIP is still available as a backup."
+    )
+
+    if not api_token:
+        st.warning("Enter your Catapult API token in the sidebar to begin.")
+        return
+
+    start_unix, end_unix = unix_range_for_date(selected_date)
+
+    col1, col2 = st.columns([1, 2])
+
+    with col1:
+        load_clicked = st.button("Load activities and periods", type="primary", key=f"{state_prefix}load")
+
+    with col2:
+        st.write(
+            f"Selected date range: `{datetime.fromtimestamp(start_unix, tz=timezone.utc).isoformat()}` "
+            f"to `{datetime.fromtimestamp(end_unix, tz=timezone.utc).isoformat()}`"
+        )
+
+    if load_clicked:
+        with st.spinner("Loading periods and activities from Catapult..."):
             try:
-                for athlete in get_athletes_in_period(base_url, api_token, period_id):
-                    athlete_id = str(safe_get(athlete, ["id", "athlete_id"], ""))
-                    if athlete_id:
-                        squad_athletes[athlete_id] = athlete
+                all_periods = get_all_periods(base_url, api_token)
+                periods_for_date = filter_periods_by_date(all_periods, start_unix, end_unix)
+                activities = get_activities_optional(base_url, api_token, start_unix, end_unix)
+                activity_options = build_activity_options(
+                    periods_for_date=periods_for_date,
+                    activities=activities,
+                    selected_start_unix=start_unix,
+                    selected_end_unix=end_unix,
+                )
+
+                st.session_state[f"{state_prefix}periods_for_date"] = periods_for_date
+                st.session_state[f"{state_prefix}activity_options"] = activity_options
+                st.session_state[f"{state_prefix}activities_loaded"] = True
+
+                st.success(
+                    f"Loaded {len(periods_for_date)} period(s) on this date across "
+                    f"{len(activity_options)} activity option(s)."
+                )
             except Exception as exc:
-                squad_load_errors.append(f"{period_display_name(period)}: {exc}")
+                st.session_state[f"{state_prefix}activities_loaded"] = False
+                st.error("Could not load Catapult data.")
+                st.exception(exc)
 
-        st.session_state["squad_signature"] = squad_signature
-        st.session_state["squad_athletes"] = squad_athletes
-        st.session_state["squad_load_errors"] = squad_load_errors
-        # Auto-detected goalkeepers become the default selection. Clearing the
-        # stored override forces the multiselect to re-seed from positions.
-        st.session_state.pop("gk_override_ids", None)
+    if not st.session_state.get(f"{state_prefix}activities_loaded"):
+        return
 
-squad_athletes = st.session_state.get("squad_athletes", {})
-squad_load_errors = st.session_state.get("squad_load_errors", [])
+    activity_options = st.session_state.get(f"{state_prefix}activity_options", {})
 
-if squad_load_errors:
-    st.warning("Some athlete lists could not be loaded. Squad grouping may be incomplete.")
-    with st.expander("Athlete loading errors"):
-        for item in squad_load_errors:
-            st.write(item)
+    if not activity_options:
+        st.error("No activities/periods found for the selected date.")
+        return
 
-if squad_athletes:
+    selected_activity_label = st.selectbox(
+        "Select activity",
+        options=list(activity_options.keys()),
+        key=f"{state_prefix}activity",
+    )
+
+    selected_activity_bundle = activity_options[selected_activity_label]
+    activity_periods = selected_activity_bundle["periods"]
+
+    if not activity_periods:
+        st.error("No periods found for this activity.")
+        return
+
+    # Show only the period name in normal use. If duplicate period names exist
+    # within the selected activity, label them as Name 1, Name 2, etc. This is useful
+    # for repeated testing bouts such as two separate "Deceleration" periods.
+    period_base_labels = [period_display_name(period) for period in activity_periods]
+    name_seen: Dict[str, int] = {}
+    period_options: Dict[str, Dict[str, Any]] = {}
+    period_export_labels: Dict[str, str] = {}
+    period_orders: Dict[str, int] = {}
+
+    for period_index, (period, base_label) in enumerate(zip(activity_periods, period_base_labels), start=1):
+        name_seen[base_label] = name_seen.get(base_label, 0) + 1
+        duplicate_number = name_seen[base_label]
+
+        # Label for the dropdown. If you have two periods both called
+        # "Deceleration", the app shows "Deceleration 1" and "Deceleration 2".
+        label = base_label
+        if period_base_labels.count(base_label) > 1:
+            label = f"{base_label} {duplicate_number}"
+
+        period_id_for_label = str(period.get("id", f"period_{period_index}"))
+        period_options[label] = period
+        period_export_labels[period_id_for_label] = label
+        period_orders[period_id_for_label] = period_index
+
+    selected_period_labels = st.multiselect(
+        "Select period(s)",
+        options=list(period_options.keys()),
+        help="Select one or more testing bouts. Example: Deceleration 1 and Deceleration 2.",
+    )
+
+    if not selected_period_labels:
+        st.warning("Select at least one period to export.")
+        return
+
+    selected_periods = [period_options[label] for label in selected_period_labels]
+
+    if len(selected_periods) > 1:
+        st.caption(
+            f"Selected {len(selected_periods)} periods. The ZIP will contain one CSV per athlete per selected period."
+        )
+
+    long_periods = []
+    missing_time_periods = []
+    for period in selected_periods:
+        period_start = parse_epoch(period.get("start_time"))
+        period_end = parse_epoch(period.get("end_time"))
+        _, duration_seconds = estimate_pages_for_period(period_start, period_end)
+        if duration_seconds is None:
+            missing_time_periods.append(period_display_name(period))
+        elif duration_seconds > LONG_EXPORT_WARNING_SECONDS:
+            long_periods.append((period_display_name(period), duration_seconds))
+
+    if long_periods:
+        st.warning(
+            "One or more selected periods is longer than 30 minutes. The app will still try to export the full period(s), "
+            "but this may take longer because every athlete is exported in internal API chunks."
+        )
+
+    if missing_time_periods:
+        st.warning(
+            "One or more selected periods does not have usable start/end timestamps. The app will use a fallback paging "
+            "strategy and stop when Catapult returns no more data."
+        )
+
+    # -----------------------------
+    # Athletes in this group
+    # -----------------------------
+    # Catapult returns position, position_id and position_name on the period
+    # athletes endpoint, so goalkeepers are identified without an extra lookup.
+    # Each tab only ever loads, extracts and reports its own group.
+    # The athlete list is cached per period selection so adjusting the squad
+    # does not re-hit the API on every Streamlit rerun.
+    squad_signature = "|".join(sorted(str(p.get("id", "")) for p in selected_periods))
+
+    if st.session_state.get(f"{state_prefix}squad_signature") != squad_signature:
+        with st.spinner(f"Loading {group_noun} athletes for the selected period(s)..."):
+            squad_athletes: Dict[str, Dict[str, Any]] = {}
+            squad_load_errors: List[str] = []
+
+            for period in selected_periods:
+                period_id = str(period.get("id", ""))
+                if not period_id:
+                    continue
+                try:
+                    for athlete in get_athletes_in_period(base_url, api_token, period_id):
+                        athlete_id = str(safe_get(athlete, ["id", "athlete_id"], ""))
+                        if athlete_id:
+                            squad_athletes[athlete_id] = athlete
+                except Exception as exc:
+                    squad_load_errors.append(f"{period_display_name(period)}: {exc}")
+
+            st.session_state[f"{state_prefix}squad_signature"] = squad_signature
+            st.session_state[f"{state_prefix}squad_athletes"] = squad_athletes
+            st.session_state[f"{state_prefix}squad_load_errors"] = squad_load_errors
+            # Clearing the stored selection re-seeds it from Catapult positions.
+            st.session_state.pop(f"{state_prefix}selected_athlete_ids", None)
+
+    squad_athletes = st.session_state.get(f"{state_prefix}squad_athletes", {})
+    squad_load_errors = st.session_state.get(f"{state_prefix}squad_load_errors", [])
+
+    if squad_load_errors:
+        st.warning("Some athlete lists could not be loaded. The squad list may be incomplete.")
+        with st.expander("Athlete loading errors"):
+            for item in squad_load_errors:
+                st.write(item)
+
+    if not squad_athletes:
+        st.error("No athletes could be loaded for the selected period(s).")
+        return
+
     athlete_label_by_id: Dict[str, str] = {}
     for athlete_id, athlete in squad_athletes.items():
         first = str(safe_get(athlete, ["first_name", "athlete_first_name"], "")).strip()
@@ -2237,220 +2240,249 @@ if squad_athletes:
         slug = athlete_position_slug(athlete)
         athlete_label_by_id[athlete_id] = f"{name} ({slug})" if slug else name
 
-    auto_gk_ids = [aid for aid, athlete in squad_athletes.items() if is_goalkeeper(athlete)]
-    unpositioned = [aid for aid, athlete in squad_athletes.items() if not athlete_position_slug(athlete)]
-
+    # Athletes belonging to this tab's group, by Catapult position.
+    auto_group_ids = [
+        aid for aid, athlete in squad_athletes.items()
+        if (is_goalkeeper(athlete) if squad_group == GROUP_GK else not is_goalkeeper(athlete))
+    ]
     sorted_ids = sorted(squad_athletes.keys(), key=lambda aid: athlete_label_by_id[aid].lower())
-    default_gk_ids = st.session_state.get("gk_override_ids", auto_gk_ids)
+    default_ids = st.session_state.get(f"{state_prefix}selected_athlete_ids", auto_group_ids)
 
-    st.subheader("Squad groups")
+    st.subheader(f"{group_label} in this period")
 
-    if auto_gk_ids:
+    if auto_group_ids:
         st.caption(
-            f"Detected {len(auto_gk_ids)} goalkeeper(s) from Catapult position data out of "
-            f"{len(squad_athletes)} athlete(s). Adjust below if any are wrong."
+            f"Found {len(auto_group_ids)} {group_noun} athlete(s) from Catapult position data, "
+            f"out of {len(squad_athletes)} in the period. Adjust below if any are wrong."
         )
     else:
         st.caption(
-            f"No goalkeepers detected from Catapult position data across {len(squad_athletes)} athlete(s). "
-            "Select any goalkeepers manually below."
+            f"No {group_noun} athletes were identified from Catapult position data across "
+            f"{len(squad_athletes)} athlete(s) in this period. Select them manually below."
         )
 
-    selected_gk_ids = st.multiselect(
-        "Goalkeepers (analysed with the GK thresholds)",
+    selected_athlete_ids = st.multiselect(
+        f"{group_label} to analyse",
         options=sorted_ids,
-        default=[aid for aid in default_gk_ids if aid in squad_athletes],
+        default=[aid for aid in default_ids if aid in squad_athletes],
         format_func=lambda aid: athlete_label_by_id.get(aid, aid),
-        help="Pre-filled from the Catapult position field. Everyone not listed here is analysed as outfield.",
+        help=(
+            "Pre-filled from the Catapult position field. Only these athletes are "
+            "extracted and analysed on this tab."
+        ),
+        key=f"{state_prefix}athletes",
     )
-    st.session_state["gk_override_ids"] = selected_gk_ids
+    st.session_state[f"{state_prefix}selected_athlete_ids"] = selected_athlete_ids
 
-    gk_override_ids = set(selected_gk_ids)
-    n_gk = len(gk_override_ids)
-    n_outfield = len(squad_athletes) - n_gk
+    include_ids = set(selected_athlete_ids)
+
+    if not include_ids:
+        st.warning(f"Select at least one athlete to analyse on the {group_label} tab.")
+        return
 
     st.caption(
-        f"**{n_outfield} outfield** at {DECEL_SETTINGS['rep_threshold_mps']:g} / "
-        f"{DECEL_SETTINGS['min_peak_speed_mps']:g} m/s  ·  "
-        f"**{n_gk} goalkeeper(s)** at {DECEL_SETTINGS_GK['rep_threshold_mps']:g} / "
-        f"{DECEL_SETTINGS_GK['min_peak_speed_mps']:g} m/s"
+        f"**{len(include_ids)} athlete(s)** will be analysed at "
+        f"{group_settings['rep_threshold_mps']:g} / {group_settings['min_peak_speed_mps']:g} m/s "
+        f"(rep threshold / minimum peak speed)."
     )
 
-    if unpositioned:
-        st.info(
-            f"{len(unpositioned)} athlete(s) have no position set in OpenField and default to outfield. "
-            "Add them above if any are goalkeepers."
+    extract_clicked = st.button(
+        f"Extract and calculate {group_noun} deceleration metrics",
+        type="primary",
+        key=f"{state_prefix}extract",
+    )
+
+    if extract_clicked:
+        all_rows: List[Dict[str, Any]] = []
+        failed_requests: List[str] = []
+        export_jobs: List[Dict[str, Any]] = []
+
+        with st.spinner(f"Loading {group_noun} athletes for selected period(s)..."):
+            for period in selected_periods:
+                period_id = str(period.get("id", ""))
+                if not period_id:
+                    failed_requests.append(f"{period_display_name(period)}: selected period has no period ID.")
+                    continue
+
+                try:
+                    athletes = get_athletes_in_period(base_url, api_token, period_id)
+                except Exception as exc:
+                    failed_requests.append(f"{period_display_name(period)}: could not load athletes: {exc}")
+                    continue
+
+                if not athletes:
+                    failed_requests.append(f"{period_display_name(period)}: no athletes found.")
+                    continue
+
+                for athlete in athletes:
+                    athlete_id = str(safe_get(athlete, ["id", "athlete_id"], ""))
+                    # This tab extracts only its own group's athletes.
+                    if athlete_id not in include_ids:
+                        continue
+                    export_jobs.append({"period": period, "athlete": athlete})
+
+        if not export_jobs:
+            st.error(f"No export jobs were created. Check that the selected {group_noun} athletes are in the selected period(s).")
+            if failed_requests:
+                with st.expander("Failed setup requests"):
+                    for item in failed_requests:
+                        st.write(item)
+            return
+
+        st.write(
+            f"Preparing **{len(export_jobs)} athlete-period analysis job(s)** from "
+            f"**{len(selected_periods)} selected period(s)**."
         )
-else:
-    gk_override_ids = set()
-    st.info("Athlete positions could not be loaded, so all athletes will be analysed as outfield.")
 
-extract_clicked = st.button("Extract and calculate deceleration metrics", type="primary")
+        progress = st.progress(0)
+        status = st.empty()
 
-if extract_clicked:
-    all_rows: List[Dict[str, Any]] = []
-    failed_requests: List[str] = []
-    export_jobs: List[Dict[str, Any]] = []
+        for idx, job in enumerate(export_jobs, start=1):
+            period = job["period"]
+            athlete = job["athlete"]
 
-    with st.spinner("Loading athletes for selected period(s)..."):
-        for period in selected_periods:
             period_id = str(period.get("id", ""))
-            if not period_id:
-                failed_requests.append(f"{period_display_name(period)}: selected period has no period ID.")
-                continue
+            period_start = parse_epoch(period.get("start_time"))
+            period_end = parse_epoch(period.get("end_time"))
+            period_export_label = period_export_labels.get(period_id, period_display_name(period))
+            period_order = period_orders.get(period_id, idx)
+
+            athlete_id = str(safe_get(athlete, ["id", "athlete_id"], ""))
+            first = str(safe_get(athlete, ["first_name", "athlete_first_name"], "")).strip()
+            last = str(safe_get(athlete, ["last_name", "athlete_last_name"], "")).strip()
+            athlete_name = " ".join([first, last]).strip() or athlete_id
+
+            status.write(
+                f"Extracting {idx}/{len(export_jobs)}: {period_export_label} — {athlete_name}"
+            )
 
             try:
-                athletes = get_athletes_in_period(base_url, api_token, period_id)
+                sensor_blocks = fetch_all_velocity_for_athlete(
+                    base_url=base_url,
+                    api_token=api_token,
+                    period_id=period_id,
+                    athlete_id=athlete_id,
+                    stream_type=stream_type,
+                    start_time=period_start,
+                    end_time=period_end,
+                )
+
+                athlete_rows = flatten_sensor_payload(
+                    sensor_blocks=sensor_blocks,
+                    athlete=athlete,
+                    period=period,
+                    activity_label=selected_activity_label,
+                    period_export_label=period_export_label,
+                    period_order=period_order,
+                    squad_group=squad_group,
+                )
+                all_rows.extend(athlete_rows)
             except Exception as exc:
-                failed_requests.append(f"{period_display_name(period)}: could not load athletes: {exc}")
-                continue
+                failed_requests.append(f"{period_export_label} — {athlete_name} ({athlete_id}): {exc}")
 
-            if not athletes:
-                failed_requests.append(f"{period_display_name(period)}: no athletes found.")
-                continue
+            progress.progress(idx / len(export_jobs))
+            time.sleep(0.05)
 
-            for athlete in athletes:
-                export_jobs.append({"period": period, "athlete": athlete})
+        status.write("Extraction complete.")
 
-    if not export_jobs:
-        st.error("No export jobs were created. Check that the selected period(s) have athletes.")
-        if failed_requests:
-            with st.expander("Failed setup requests"):
-                for item in failed_requests:
-                    st.write(item)
-        st.stop()
+        if not all_rows:
+            st.error("No velocity rows were returned. Check that the selected period(s) are full-synced and have sensor data.")
+            if failed_requests:
+                with st.expander("Failed requests"):
+                    for item in failed_requests:
+                        st.write(item)
+            return
 
-    st.write(
-        f"Preparing **{len(export_jobs)} athlete-period analysis job(s)** from "
-        f"**{len(selected_periods)} selected period(s)**."
-    )
+        df = pd.DataFrame(all_rows)
 
-    progress = st.progress(0)
-    status = st.empty()
+        # Stable export column order.
+        ordered_columns = [
+            "athlete_name",
+            "athlete_id",
+            "squad_group",
+            "position",
+            "position_name",
+            "activity_name",
+            "activity_id",
+            "period_name",
+            "period_export_label",
+            "period_order",
+            "period_id",
+            "stream_type",
+            "device_id",
+            "timestamp_unix_s",
+            "centiseconds",
+            "timestamp_s",
+            "datetime_utc",
+            "velocity_mps",
+            "raw_velocity_mps",
+        ]
+        df = df[[col for col in ordered_columns if col in df.columns]]
 
-    for idx, job in enumerate(export_jobs, start=1):
-        period = job["period"]
-        athlete = job["athlete"]
+        n_periods_returned = df["period_id"].nunique() if "period_id" in df.columns else len(selected_periods)
+        n_athletes_returned = df["athlete_name"].nunique() if "athlete_name" in df.columns else 0
 
-        period_id = str(period.get("id", ""))
-        period_start = parse_epoch(period.get("start_time"))
-        period_end = parse_epoch(period.get("end_time"))
-        period_export_label = period_export_labels.get(period_id, period_display_name(period))
-        period_order = period_orders.get(period_id, idx)
-
-        athlete_id = str(safe_get(athlete, ["id", "athlete_id"], ""))
-        first = str(safe_get(athlete, ["first_name", "athlete_first_name"], "")).strip()
-        last = str(safe_get(athlete, ["last_name", "athlete_last_name"], "")).strip()
-        athlete_name = " ".join([first, last]).strip() or athlete_id
-
-        # Manual override wins over the Catapult position field.
-        squad_group = squad_group_for_athlete(athlete, gk_override_ids=gk_override_ids)
-
-        status.write(
-            f"Extracting {idx}/{len(export_jobs)}: {period_export_label} — {athlete_name} ({squad_group})"
+        st.success(
+            f"Velocity extraction complete: {len(df):,} rows across {n_athletes_returned} athlete(s) and {n_periods_returned} period(s)."
         )
 
-        try:
-            sensor_blocks = fetch_all_velocity_for_athlete(
-                base_url=base_url,
-                api_token=api_token,
-                period_id=period_id,
-                athlete_id=athlete_id,
-                stream_type=stream_type,
-                start_time=period_start,
-                end_time=period_end,
-            )
-
-            athlete_rows = flatten_sensor_payload(
-                sensor_blocks=sensor_blocks,
-                athlete=athlete,
-                period=period,
-                activity_label=selected_activity_label,
-                period_export_label=period_export_label,
-                period_order=period_order,
-                squad_group=squad_group,
-            )
-            all_rows.extend(athlete_rows)
-        except Exception as exc:
-            failed_requests.append(f"{period_export_label} — {athlete_name} ({athlete_id}): {exc}")
-
-        progress.progress(idx / len(export_jobs))
-        time.sleep(0.05)
-
-    status.write("Extraction complete.")
-
-    if not all_rows:
-        st.error("No velocity rows were returned. Check that the selected period(s) are full-synced and have sensor data.")
         if failed_requests:
+            st.warning(f"{len(failed_requests)} request(s) failed. CSVs were still created for successful requests.")
             with st.expander("Failed requests"):
                 for item in failed_requests:
                     st.write(item)
-        st.stop()
 
-    df = pd.DataFrame(all_rows)
+        if len(selected_periods) == 1:
+            period_stub = selected_periods[0].get("name", "period")
+        else:
+            period_stub = "multi_period"
 
-    # Stable export column order.
-    ordered_columns = [
-        "athlete_name",
-        "athlete_id",
-        "squad_group",
-        "position",
-        "position_name",
-        "activity_name",
-        "activity_id",
-        "period_name",
-        "period_export_label",
-        "period_order",
-        "period_id",
-        "stream_type",
-        "device_id",
-        "timestamp_unix_s",
-        "centiseconds",
-        "timestamp_s",
-        "datetime_utc",
-        "velocity_mps",
-        "raw_velocity_mps",
-    ]
-    df = df[[col for col in ordered_columns if col in df.columns]]
+        file_stub = clean_filename(
+            f"catapult_{group_slug}_deceleration_analysis_{selected_date}_{period_stub}"
+        )
 
-    n_periods_returned = df["period_id"].nunique() if "period_id" in df.columns else len(selected_periods)
-    n_athletes_returned = df["athlete_name"].nunique() if "athlete_name" in df.columns else 0
+        with st.spinner("Calculating deceleration metrics..."):
+            test_date_label = selected_date.strftime("%d/%m/%Y") if hasattr(selected_date, "strftime") else str(selected_date)
+            analysis_results = analyse_extracted_velocity_data(df, test_date_label=test_date_label)
+            excel_bytes = analysis_results_to_excel_bytes(analysis_results)
 
-    st.success(
-        f"Velocity extraction complete: {len(df):,} rows across {n_athletes_returned} athlete(s) and {n_periods_returned} period(s)."
+        zip_stub = clean_filename(f"catapult_{group_slug}_10hz_velocity_{selected_date}_{period_stub}")
+        zip_bytes = dataframes_to_player_period_zip_bytes(df, file_stub=zip_stub)
+
+        st.session_state[f"{state_prefix}latest_analysis_results"] = analysis_results
+        st.session_state[f"{state_prefix}latest_raw_df"] = df
+        st.session_state[f"{state_prefix}latest_excel_bytes"] = excel_bytes
+        st.session_state[f"{state_prefix}latest_zip_bytes"] = zip_bytes
+        st.session_state[f"{state_prefix}latest_file_stub"] = file_stub
+        st.session_state[f"{state_prefix}latest_zip_stub"] = zip_stub
+        st.session_state[f"{state_prefix}latest_failed_requests"] = failed_requests
+
+        st.success("Extraction and analysis complete. Outputs are shown below.")
+
+    render_latest_outputs(state_prefix=state_prefix, group_label=group_label, group_settings=group_settings)
+
+
+# -----------------------------
+# Top-level squad tabs
+# -----------------------------
+# Outfield and Goalkeepers are fully separate workflows. Each tab selects its
+# own periods, extracts only its own athletes and produces its own workbook.
+outfield_tab, gk_tab = st.tabs(["Outfield", "Goalkeepers"])
+
+with outfield_tab:
+    run_group_workflow(
+        squad_group=GROUP_OUTFIELD,
+        base_url=base_url,
+        api_token=api_token,
+        selected_date=selected_date,
+        stream_type=stream_type,
     )
 
-    if failed_requests:
-        st.warning(f"{len(failed_requests)} request(s) failed. CSVs were still created for successful requests.")
-        with st.expander("Failed requests"):
-            for item in failed_requests:
-                st.write(item)
-
-    if len(selected_periods) == 1:
-        period_stub = selected_periods[0].get("name", "period")
-    else:
-        period_stub = "multi_period"
-
-    file_stub = clean_filename(
-        f"catapult_deceleration_analysis_{selected_date}_{period_stub}"
+with gk_tab:
+    run_group_workflow(
+        squad_group=GROUP_GK,
+        base_url=base_url,
+        api_token=api_token,
+        selected_date=selected_date,
+        stream_type=stream_type,
     )
-
-    with st.spinner("Calculating deceleration metrics..."):
-        test_date_label = selected_date.strftime("%d/%m/%Y") if hasattr(selected_date, "strftime") else str(selected_date)
-        analysis_results = analyse_extracted_velocity_data(df, test_date_label=test_date_label)
-        excel_bytes = analysis_results_to_excel_bytes(analysis_results)
-
-    zip_stub = clean_filename(f"catapult_10hz_velocity_{selected_date}_{period_stub}")
-    zip_bytes = dataframes_to_player_period_zip_bytes(df, file_stub=zip_stub)
-
-    st.session_state["latest_analysis_results"] = analysis_results
-    st.session_state["latest_raw_df"] = df
-    st.session_state["latest_excel_bytes"] = excel_bytes
-    st.session_state["latest_zip_bytes"] = zip_bytes
-    st.session_state["latest_file_stub"] = file_stub
-    st.session_state["latest_zip_stub"] = zip_stub
-    st.session_state["latest_failed_requests"] = failed_requests
-
-    st.success("Extraction and analysis complete. Outputs are shown below.")
-
-render_latest_outputs()
