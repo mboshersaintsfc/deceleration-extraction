@@ -1995,6 +1995,90 @@ if missing_time_periods:
         "strategy and stop when Catapult returns no more data."
     )
 
+# ------------------------------------------------------------------
+# TEMPORARY DIAGNOSTIC - remove once GK auto-detection is settled.
+#
+# Purpose: find out whether Catapult supplies a position/group field we can use
+# to identify goalkeepers automatically. Two endpoints are worth checking:
+#   /periods/{id}/athletes  - participation list actually used by this app
+#   /athletes               - full roster, which often carries richer profile data
+# This only reads and displays field names plus a sample athlete. It does not
+# change extraction or analysis.
+# ------------------------------------------------------------------
+with st.expander("Check whether Catapult supplies athlete position (temporary)"):
+    st.caption(
+        "Run this once to see what athlete fields Catapult returns. "
+        "Look for anything like position, role, group, tag or squad."
+    )
+
+    if st.button("Inspect athlete fields"):
+        diagnostic_period = selected_periods[0]
+        diagnostic_period_id = str(diagnostic_period.get("id", ""))
+
+        st.markdown(f"**Period used for this check:** {period_display_name(diagnostic_period)}")
+
+        # 1. The endpoint the app already calls.
+        st.markdown("---")
+        st.markdown("**Endpoint 1: `/periods/{period_id}/athletes`** (used by this app)")
+        try:
+            diag_athletes = get_athletes_in_period(base_url, api_token, diagnostic_period_id)
+            if not diag_athletes:
+                st.warning("No athletes returned for this period.")
+            else:
+                all_keys = sorted({key for item in diag_athletes if isinstance(item, dict) for key in item})
+                st.write(f"{len(diag_athletes)} athlete(s). Fields present:")
+                st.code("\n".join(all_keys) or "(none)")
+
+                likely = [
+                    key for key in all_keys
+                    if any(term in key.lower() for term in ["position", "role", "group", "tag", "squad", "type"])
+                ]
+                if likely:
+                    st.success(f"Possible position/grouping field(s): {', '.join(likely)}")
+                else:
+                    st.info("No obvious position field on this endpoint. Check endpoint 2 below.")
+
+                st.write("Sample athlete (first record, unredacted):")
+                st.json(diag_athletes[0])
+        except Exception as exc:
+            st.error("Could not load athletes for the diagnostic.")
+            st.exception(exc)
+
+        # 2. The full roster endpoint, which may carry profile data the
+        #    participation endpoint omits.
+        st.markdown("---")
+        st.markdown("**Endpoint 2: `/athletes`** (full roster)")
+        try:
+            roster = extract_list(request_json(base_url, "/athletes", api_token))
+            if not roster:
+                st.warning("No roster data returned, or the token lacks access to /athletes.")
+            else:
+                roster_keys = sorted({key for item in roster if isinstance(item, dict) for key in item})
+                st.write(f"{len(roster)} athlete(s) on the roster. Fields present:")
+                st.code("\n".join(roster_keys) or "(none)")
+
+                likely_roster = [
+                    key for key in roster_keys
+                    if any(term in key.lower() for term in ["position", "role", "group", "tag", "squad", "type"])
+                ]
+                if likely_roster:
+                    st.success(f"Possible position/grouping field(s): {', '.join(likely_roster)}")
+
+                    # Show the distinct values so we can see whether goalkeepers
+                    # are labelled consistently enough to filter on.
+                    for key in likely_roster:
+                        values = sorted({str(item.get(key)) for item in roster if isinstance(item, dict) and item.get(key) not in [None, ""]})
+                        st.write(f"Distinct values for `{key}`:")
+                        st.code("\n".join(values[:40]) or "(empty)")
+                else:
+                    st.info("No obvious position field on the roster either.")
+
+                st.write("Sample athlete (first record, unredacted):")
+                st.json(roster[0])
+        except Exception as exc:
+            st.error("Could not load /athletes for the diagnostic.")
+            st.exception(exc)
+
 extract_clicked = st.button("Extract and calculate deceleration metrics", type="primary")
 
 if extract_clicked:

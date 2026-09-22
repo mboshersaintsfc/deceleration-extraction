@@ -1,0 +1,35 @@
+# Credentials - never commit
+# The Catapult API token is entered at runtime in the app. Any local copy kept
+# for convenience must stay out of git.
+API Key.txt
+API Key.py
+API_Key.txt
+*api*key*
+*API*Key*
+*.token
+.env
+.env.*
+
+# Streamlit secrets (contains APP_PASSWORD)
+.streamlit/secrets.toml
+
+# Athlete data - exports are generated in memory and downloaded by the user.
+# Anything landing in the repo folder is accidental and must not be committed.
+*.csv
+*.xlsx
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
