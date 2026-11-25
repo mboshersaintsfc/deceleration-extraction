@@ -365,7 +365,11 @@ def get_period_sensor_page(
     page: int,
     page_size_seconds: int,
     nulls: bool = True,
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Return (sensor blocks, short description of the raw response).
+
+    The description is used only to explain an empty extraction to the user.
+    """
     params: Dict[str, Any] = {
         "parameters": SENSOR_PARAMETERS,
         "page": page,
@@ -388,7 +392,40 @@ def get_period_sensor_page(
         params=params,
         timeout=90,
     )
-    return extract_list(payload)
+    return normalise_sensor_blocks(payload), describe_sensor_payload(payload)
+
+
+def normalise_sensor_blocks(payload: Any) -> List[Dict[str, Any]]:
+    """Return the sensor response as a list of per-athlete blocks.
+
+    The endpoint normally returns a list of blocks, each with a "data" list of
+    samples. If a single block comes back as an object instead, extract_list
+    would unwrap its "data" key and hand back the samples themselves, which
+    then look like blocks with no data. Detect that and wrap the object.
+    """
+    items = extract_list(payload)
+    if isinstance(payload, dict) and items and all(
+        isinstance(item, dict) and "ts" in item for item in items[:5]
+    ):
+        return [payload]
+    return [item for item in items if isinstance(item, dict)]
+
+
+def describe_sensor_payload(payload: Any) -> str:
+    """Summarise a sensor response's shape (keys and counts only, no values)."""
+    if isinstance(payload, list):
+        if not payload:
+            return "empty list"
+        first = payload[0]
+        if isinstance(first, dict):
+            data = first.get("data")
+            data_note = f", first block has {len(data)} sample(s)" if isinstance(data, list) else ", first block has no 'data' list"
+            stream_note = f", stream_type={first.get('stream_type')!r}" if "stream_type" in first else ""
+            return f"list of {len(payload)} block(s), keys {sorted(first.keys())[:10]}{data_note}{stream_note}"
+        return f"list of {len(payload)} {type(first).__name__} item(s)"
+    if isinstance(payload, dict):
+        return f"object with keys {sorted(payload.keys())[:10]}"
+    return f"{type(payload).__name__} response"
 
 
 # -----------------------------
@@ -603,12 +640,27 @@ def fetch_all_velocity_for_athlete(
     stream_type: Optional[str],
     start_time: Optional[int],
     end_time: Optional[int],
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Return (sensor blocks, diagnostic note).
+
+    The note is only meaningful when no samples came back; it records the
+    period window requested and what the first empty page looked like.
+    """
     all_blocks: List[Dict[str, Any]] = []
     pages_to_fetch, duration_seconds = estimate_pages_for_period(start_time, end_time)
 
+    if start_time is None or end_time is None:
+        window_note = "period has no usable start/end timestamps, requested without a time window"
+    else:
+        window_note = (
+            f"window {datetime.fromtimestamp(start_time, tz=timezone.utc):%Y-%m-%d %H:%M:%S} to "
+            f"{datetime.fromtimestamp(end_time, tz=timezone.utc):%H:%M:%S} UTC "
+            f"({duration_seconds}s, {pages_to_fetch} page(s) planned)"
+        )
+    empty_note = ""
+
     for page in range(1, pages_to_fetch + 1):
-        blocks = get_period_sensor_page(
+        blocks, payload_description = get_period_sensor_page(
             base_url=base_url,
             api_token=api_token,
             period_id=period_id,
@@ -624,12 +676,13 @@ def fetch_all_velocity_for_athlete(
         rows_on_page = sum(len(block.get("data", [])) for block in blocks if isinstance(block, dict))
 
         if rows_on_page == 0:
+            empty_note = f"{window_note}; page {page} returned {payload_description}"
             break
 
         all_blocks.extend(blocks)
         time.sleep(0.05)  # small pause to reduce request pressure
 
-    return all_blocks
+    return all_blocks, empty_note
 
 
 def build_r_ready_velocity_export(export_df: pd.DataFrame) -> pd.DataFrame:
@@ -2357,7 +2410,7 @@ def run_group_workflow(
             )
 
             try:
-                sensor_blocks = fetch_all_velocity_for_athlete(
+                sensor_blocks, empty_note = fetch_all_velocity_for_athlete(
                     base_url=base_url,
                     api_token=api_token,
                     period_id=period_id,
@@ -2376,6 +2429,13 @@ def run_group_workflow(
                     period_order=period_order,
                     squad_group=squad_group,
                 )
+                if not athlete_rows:
+                    # Not an HTTP error, but the analyst needs to know which
+                    # athlete came back empty and what Catapult actually sent.
+                    failed_requests.append(
+                        f"{period_export_label} — {athlete_name} ({athlete_id}): no sensor samples returned "
+                        f"({empty_note or 'blocks returned but contained no samples'})"
+                    )
                 all_rows.extend(athlete_rows)
             except Exception as exc:
                 failed_requests.append(f"{period_export_label} — {athlete_name} ({athlete_id}): {exc}")
