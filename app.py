@@ -2203,6 +2203,7 @@ def run_group_workflow(
         "Select period(s)",
         options=list(period_options.keys()),
         help="Select one or more testing bouts. Example: Deceleration 1 and Deceleration 2.",
+        key=f"{state_prefix}periods",
     )
 
     if not selected_period_labels:
@@ -2270,7 +2271,12 @@ def run_group_workflow(
             st.session_state[f"{state_prefix}squad_athletes"] = squad_athletes
             st.session_state[f"{state_prefix}squad_load_errors"] = squad_load_errors
             # Clearing the stored selection re-seeds it from Catapult positions.
+            # The multiselect's own keyed state must be cleared too: a keyed
+            # widget ignores `default` once it has a value, so without this an
+            # athlete who only appears in a newly added period is listed but
+            # never pre-selected.
             st.session_state.pop(f"{state_prefix}selected_athlete_ids", None)
+            st.session_state.pop(f"{state_prefix}athletes", None)
 
     squad_athletes = st.session_state.get(f"{state_prefix}squad_athletes", {})
     squad_load_errors = st.session_state.get(f"{state_prefix}squad_load_errors", [])
